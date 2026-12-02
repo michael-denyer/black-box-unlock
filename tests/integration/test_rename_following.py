@@ -114,3 +114,59 @@ def test_xray_does_not_follow_a_reused_path_into_another_files_history(tmp_path:
 
     assert result.revisions_analyzed == 2
     assert [(f.name, f.revisions) for f in result.functions] == [("gamma", 2)]
+
+
+def test_merge_after_rename_keeps_sibling_branch_commits_in_analysis_and_xray(tmp_path: Path):
+    """Concurrent edits on the old name merged after a rename still attribute to the new path."""
+    repo = tmp_path / "merged_rename"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+
+    def commit_dated(message: str, date: str) -> None:
+        env = {
+            **__import__("os").environ,
+            "GIT_AUTHOR_DATE": date,
+            "GIT_COMMITTER_DATE": date,
+        }
+        subprocess.run(
+            ["git", "-C", str(repo), "commit", "-m", message],
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+
+    (repo / "old.py").write_text("def target():\n    return 1\n\ndef other():\n    return 2\n")
+    _git(repo, "add", ".")
+    commit_dated("feat: init", "2026-11-01T10:00:00Z")
+
+    _git(repo, "checkout", "-b", "feat")
+    _git(repo, "mv", "old.py", "new.py")
+    commit_dated("refactor: rename old to new", "2026-11-02T10:00:00Z")
+
+    _git(repo, "checkout", "main")
+    (repo / "old.py").write_text("def target():\n    return 99\n\ndef other():\n    return 2\n")
+    _git(repo, "add", "old.py")
+    commit_dated("fix: hotfix target on main", "2026-11-03T10:00:00Z")
+
+    env = {
+        **__import__("os").environ,
+        "GIT_AUTHOR_DATE": "2026-11-04T10:00:00Z",
+        "GIT_COMMITTER_DATE": "2026-11-04T10:00:00Z",
+    }
+    subprocess.run(
+        ["git", "-C", str(repo), "merge", "--no-ff", "feat", "-m", "merge feat"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+
+    result = run_analysis(repo, days=365, include_ci=False, xray_top=0)
+    assert [(f.path, f.commits, f.bugfix_commits, f.renamed_from) for f in result.files] == [
+        ("new.py", 3, 1, ["old.py"])
+    ]
+
+    xr = xray_file(repo, "new.py", days=365)
+    assert xr.revisions_analyzed == 2
+    assert {f.name: f.revisions for f in xr.functions} == {"target": 2, "other": 1}

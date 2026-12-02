@@ -274,10 +274,11 @@ class TestAnalysisCache:
 
 
 class TestToolRegistration:
-    def test_all_eight_tools_registered(self):
+    def test_all_nine_tools_registered(self):
         names = {t.name for t in asyncio.run(mcp_server.mcp.list_tools())}
         assert names == {
             "get_hotspots",
+            "get_repo_overview",
             "get_file_forensics",
             "get_coupled_files",
             "get_ownership",
@@ -664,3 +665,66 @@ class TestXrayNotRequested:
         assert hotspot["xray_skipped"] == "not requested"
         assert "functions" not in info
         assert "xray_failed" not in hotspot
+        assert "coupled_with" not in hotspot
+        assert hotspot["coupled_count"] == 1
+
+
+class TestMcpHardeningAndOverview:
+    def test_invalid_bounds_raise_tool_error(self):
+        for name, args in [
+            ("review_change", {"repo_path": ".", "days": 0}),
+            ("review_change", {"repo_path": ".", "min_coupling": 1.5}),
+            ("get_hotspots", {"repo_path": ".", "top_n": -1}),
+            ("get_hotspots", {"repo_path": ".", "days": 0}),
+            ("xray_file", {"file_path": "src/black_box_unlock/cli.py", "revision_cap": 0}),
+        ]:
+            with pytest.raises(ToolError) as raised:
+                asyncio.run(mcp_server.mcp.call_tool(name, args, context=None))
+            assert not isinstance(raised.value, UnexpectedToolError)
+
+    def test_bbu_toml_edit_invalidates_analysis_cache(self, scratch):
+        for i in range(2):
+            (scratch / "a.py").write_text(f"a = {i}\n")
+            (scratch / "b.py").write_text(f"b = {i}\n")
+            _git(scratch, "add", ".")
+            _git(
+                scratch,
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-m",
+                f"pair {i}",
+            )
+        mcp_server._cache.clear()
+        before = mcp_server.get_coupled_files("a.py", repo_path=str(scratch))
+        assert len(before["coupled_files"]) == 1
+
+        (scratch / ".bbu.toml").write_text("[coupling]\nmin_shared_revisions = 10\n")
+        after = mcp_server.get_coupled_files("a.py", repo_path=str(scratch))
+
+        assert after["coupled_files"] == []
+        assert after["provenance"]["cached"] is False
+
+    def test_get_hotspots_works_from_subdirectory(self, scratch):
+        sub = scratch / "sub"
+        sub.mkdir()
+        mcp_server._cache.clear()
+
+        out = mcp_server.get_hotspots(repo_path=str(sub), top_n=5)
+
+        assert out["hotspots"]
+
+    @patch("black_box_unlock.mcp_server._analysis")
+    def test_get_repo_overview_returns_compact_summary(self, mock_analysis):
+        mock_analysis.return_value = _result()
+
+        out = mcp_server.get_repo_overview(repo_path=".", days=90, top_n=5)
+
+        assert out["repo"] == "demo"
+        assert out["summary"]["total_files"] == 2
+        assert len(out["hotspots"]) == 2
+        assert "coupled_with" not in out["hotspots"][0]
+        assert out["hotspots"][0]["coupled_count"] == 1
+        assert "provenance" in out

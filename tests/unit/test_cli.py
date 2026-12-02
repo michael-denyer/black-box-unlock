@@ -549,7 +549,9 @@ class TestCouplingGuardHookCommand:
 
         assert result.exit_code == 0
         assert json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
-        mock_warnings.assert_called_once_with("src/a.py", repo.resolve())
+        mock_warnings.assert_called_once_with(
+            "src/a.py", repo.resolve(), exclude_paths=frozenset({"src/a.py"})
+        )
 
     def test_subdirectory_resolves_the_repository_root(self, tmp_path):
         repo = _coupled_repo(tmp_path / "repo")
@@ -654,9 +656,13 @@ class TestOptionBounds:
         [
             ["analyze-repo", "--min-coupling", "1.5"],
             ["analyze-repo", "--min-coupling", "-1"],
+            ["analyze-repo", "--days", "0"],
             ["review-change", "--min-coupling", "1.5"],
             ["review-change", "--min-shared-revisions", "0"],
+            ["review-change", "--days", "0"],
             ["xray", "mod.py", "--min-coupling", "1.5"],
+            ["xray", "mod.py", "--days", "0"],
+            ["xray", "mod.py", "--cap", "0"],
         ],
     )
     def test_out_of_range_values_are_rejected_before_analysis(self, args):
@@ -687,3 +693,59 @@ class TestCouplingGuardHookOutsideRepo:
         assert result.exit_code == 0
         assert result.stdout == ""
         assert not (repo / ".git" / "bbu" / "hook.log").exists()
+
+    def test_hook_resolves_repo_from_parent_workspace_and_linked_worktree(self, tmp_path):
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        repo = _coupled_repo(ws / "repo")
+        wt = repo / ".claude" / "worktrees" / "feat"
+        _git(repo, "worktree", "add", str(wt), "-b", "feat")
+
+        from_parent = runner.invoke(
+            app,
+            ["coupling-guard-hook", "--repo", str(ws)],
+            input=_hook_payload(repo / "a.py"),
+        )
+        assert from_parent.exit_code == 0
+        assert "b.py" in json.loads(from_parent.stdout)["hookSpecificOutput"]["additionalContext"]
+
+        from_main_to_wt = runner.invoke(
+            app,
+            ["coupling-guard-hook"],
+            input=_hook_payload(wt / "a.py"),
+        )
+        assert from_main_to_wt.exit_code == 0
+        assert (
+            "b.py" in json.loads(from_main_to_wt.stdout)["hookSpecificOutput"]["additionalContext"]
+        )
+
+    def test_hook_suppresses_already_modified_partner(self, tmp_path):
+        repo = _coupled_repo(tmp_path / "repo")
+        (repo / "a.py").write_text("changed a\n")
+        (repo / "b.py").write_text("changed b\n")
+
+        result = runner.invoke(
+            app,
+            ["coupling-guard-hook", "--repo", str(repo)],
+            input=_hook_payload(repo / "b.py"),
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout == ""
+
+    def test_doctor_and_cli_paths_work_from_subdirectory(self, tmp_path):
+        repo = _coupled_repo(tmp_path / "repo")
+        sub = repo / "sub"
+        sub.mkdir()
+
+        doc = json.loads(runner.invoke(app, ["doctor", "--repo", str(sub)]).stdout)
+        assert doc["ok"] is True
+        assert doc["checks"]["repository"] is True
+
+        guard_dot = runner.invoke(app, ["coupling-guard", "./a.py", "--repo", str(repo)])
+        assert guard_dot.exit_code == 0
+        assert "b.py" in guard_dot.stdout
+
+        empty_base = runner.invoke(app, ["review-change", "--repo", str(repo), "--base", ""])
+        assert empty_base.exit_code == 1
+        assert "Error:" in empty_base.stdout

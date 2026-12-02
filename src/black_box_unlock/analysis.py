@@ -4,13 +4,14 @@ import json
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from loguru import logger
 
 from . import __version__
 from .cicd.github_actions import collect_ci_signals
 from .cicd.models import CIAnalysis
-from .complexity import indentation_complexity
+from .complexity import indentation_complexity, indentation_complexity_text
 from .config import ProjectConfig, load_project_config
 from .core.models import (
     AnalysisParameters,
@@ -27,9 +28,11 @@ from .git.coupling import analyze_temporal_coupling, couplings_by_file
 from .git.defects import bugfix_counts
 from .git.history import load_history_window
 from .git.ownership import parse_ownership_from_history
-from .git.run import head_oid, is_shallow
+from .git.run import head_oid, is_shallow, read_git_blobs
 from .git.xray import xray_file
 from .path_roles import classify_path_role
+
+ComplexitySource = Literal["tree", "index", "working_tree"]
 
 
 def _canonicalize_ci_paths(
@@ -95,13 +98,32 @@ def _ci_signals(repo_path: Path, days: int, aliases: dict[str, str]) -> CIAnalys
     return ci_analysis
 
 
+_XRAY_PRIORITY_ROLES = frozenset({"source", "migration"})
+
+
 def _xray_top_hotspots(repo_path: Path, files: list[FileForensics], top: int, days: int) -> int:
-    """Attach per-function churn to the top hotspots in place; return how many were X-Rayed."""
+    """Attach per-function churn to the top code hotspots in place; return how many were X-Rayed.
+
+    Prioritizes source and migration files so test suites do not crowd out code
+    hotspots. Files not selected for auto X-Ray record ``xray_skipped="not requested"``
+    so empty ``functions`` is never ambiguous.
+    """
     if top <= 0:
+        for f in files:
+            f.xray_skipped = "not requested"
         return 0
+    prioritized = [f for f in files if f.path_role.value in _XRAY_PRIORITY_ROLES]
+    remainder = [f for f in files if f.path_role.value not in _XRAY_PRIORITY_ROLES]
+    selected = [*prioritized, *remainder][:top]
+    selected_ids = {id(f) for f in selected}
+    for f in files:
+        if id(f) not in selected_ids:
+            f.xray_skipped = "not requested"
+
     xrayed = 0
-    for f in files[:top]:
+    for f in selected:
         if not (repo_path / f.path).exists():
+            f.xray_skipped = "file absent from working tree"
             continue
         try:
             xray = xray_file(repo_path, f.path, days=days)
@@ -115,6 +137,45 @@ def _xray_top_hotspots(repo_path: Path, files: list[FileForensics], top: int, da
     return xrayed
 
 
+def _complexity_by_path(
+    repo_path: Path,
+    all_paths: set[str],
+    *,
+    rev: str | None,
+    ensure_paths: frozenset[str],
+    complexity_source: ComplexitySource,
+) -> dict[str, float]:
+    """Score each path's complexity from git objects (default/index) or working tree."""
+    if not (repo_path / ".git").exists():
+        return {path: indentation_complexity(repo_path / path) for path in all_paths}
+
+    if complexity_source == "index":
+        blobs = read_git_blobs(repo_path, "", sorted(all_paths))
+        return {
+            path: indentation_complexity_text(Path(path), blobs[path]) if path in blobs else 0.0
+            for path in all_paths
+        }
+
+    if complexity_source == "working_tree":
+        tree_paths = sorted(all_paths - ensure_paths)
+        blobs = read_git_blobs(repo_path, rev or "HEAD", tree_paths) if tree_paths else {}
+        scores: dict[str, float] = {}
+        for path in all_paths:
+            if path in ensure_paths:
+                scores[path] = indentation_complexity(repo_path / path)
+            elif path in blobs:
+                scores[path] = indentation_complexity_text(Path(path), blobs[path])
+            else:
+                scores[path] = 0.0
+        return scores
+
+    blobs = read_git_blobs(repo_path, rev or "HEAD", sorted(all_paths))
+    return {
+        path: indentation_complexity_text(Path(path), blobs[path]) if path in blobs else 0.0
+        for path in all_paths
+    }
+
+
 def run_analysis(  # [2a] Main analysis pipeline
     repo_path: Path,
     days: int = 30,
@@ -126,6 +187,7 @@ def run_analysis(  # [2a] Main analysis pipeline
     ensure_paths: frozenset[str] = frozenset(),
     path_aliases: dict[str, str] | None = None,
     rev: str | None = None,
+    complexity_source: ComplexitySource = "tree",
 ) -> AnalysisResult:
     """Run complete forensic analysis on a repository.
 
@@ -194,6 +256,14 @@ def run_analysis(  # [2a] Main analysis pipeline
         | set(ensure_paths)
     )
 
+    complexities = _complexity_by_path(
+        repo_path,
+        all_paths,
+        rev=rev,
+        ensure_paths=ensure_paths,
+        complexity_source=complexity_source,
+    )
+
     # Build FileForensics for each file
     files: list[FileForensics] = []
     for path in all_paths:
@@ -206,7 +276,7 @@ def run_analysis(  # [2a] Main analysis pipeline
                 path_role=classify_path_role(path, config.path_roles).role,
                 commits=churn.commits if churn else 0,
                 lines_changed=churn.total_lines_changed if churn else 0,
-                complexity=indentation_complexity(repo_path / path),
+                complexity=complexities.get(path, 0.0),
                 authors=ownership.authors if ownership else [],
                 main_author=ownership.main_author if ownership else None,
                 main_author_share=ownership.main_author_share if ownership else 0.0,

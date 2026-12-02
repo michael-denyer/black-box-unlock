@@ -149,29 +149,29 @@ class TestDeletionAttribution:
 
 class TestUnsupportedLanguage:
     @pytest.fixture
-    def js_repo(self, tmp_path):
+    def zig_repo(self, tmp_path):
         _run(["git", "init", "-b", "main"], tmp_path)
         _run(["git", "config", "user.email", "t@example.com"], tmp_path)
         _run(["git", "config", "user.name", "Tester"], tmp_path)
         for i in range(2):
-            (tmp_path / "x.js").write_text(f"function f() {{\n  return {i};\n}}\n")
+            (tmp_path / "x.zig").write_text(f"pub fn f() usize {{\n    return {i};\n}}\n")
             _run(["git", "add", "."], tmp_path)
             _run(["git", "commit", "-m", f"step {i}"], tmp_path)
         return tmp_path
 
-    def test_xray_file_reports_skip_instead_of_guessing(self, js_repo):
-        result = xray_file(js_repo, "x.js", days=365)
+    def test_xray_file_reports_skip_instead_of_guessing(self, zig_repo):
+        result = xray_file(zig_repo, "x.zig", days=365)
         assert result.functions == []
         assert result.skipped == "unsupported language"
 
-    def test_top_hotspot_pass_records_skip(self, js_repo):
+    def test_top_hotspot_pass_records_skip(self, zig_repo):
         from black_box_unlock.analysis import run_analysis
 
-        result = run_analysis(js_repo, days=365, include_ci=False, xray_top=5)
-        js = next(f for f in result.files if f.path == "x.js")
-        assert js.xray_skipped == "unsupported language"
-        assert js.xray_failed is False
-        assert js.functions == []
+        result = run_analysis(zig_repo, days=365, include_ci=False, xray_top=5)
+        zig = next(f for f in result.files if f.path == "x.zig")
+        assert zig.xray_skipped == "unsupported language"
+        assert zig.xray_failed is False
+        assert zig.functions == []
         assert result.summary.xrayed_files == 0
 
 
@@ -202,3 +202,63 @@ class TestUnparseableSnapshot:
         assert f.score_unavailable_reason == "current snapshot could not be parsed"
         dumped = f.model_dump(mode="json")
         assert dumped["hotspot_score"] is None and dumped["complexity"] is None
+
+
+class TestXrayHardeningAndLanguages:
+    def test_git_color_and_noprefix_configs_do_not_break_xray(self, tmp_path):
+        _run(["git", "init", "-b", "main"], tmp_path)
+        _run(["git", "config", "user.email", "t@example.com"], tmp_path)
+        _run(["git", "config", "user.name", "Tester"], tmp_path)
+        (tmp_path / "old.py").write_text("def handle():\n    return 1\n")
+        _run(["git", "add", "."], tmp_path)
+        _run(["git", "commit", "-m", "init"], tmp_path)
+        _run(["git", "mv", "old.py", "new.py"], tmp_path)
+        (tmp_path / "new.py").write_text("def handle():\n    return 2\n")
+        _run(["git", "commit", "-am", "rename and edit"], tmp_path)
+
+        _run(["git", "config", "color.ui", "always"], tmp_path)
+        _run(["git", "config", "diff.noprefix", "true"], tmp_path)
+        result = xray_file(tmp_path, "new.py", days=365)
+
+        assert result.revisions_analyzed == 2
+        assert [(f.name, f.revisions) for f in result.functions] == [("handle", 2)]
+
+    def test_empty_file_creation_stops_history_from_deleted_predecessor(self, tmp_path):
+        _run(["git", "init", "-b", "main"], tmp_path)
+        _run(["git", "config", "user.email", "t@example.com"], tmp_path)
+        _run(["git", "config", "user.name", "Tester"], tmp_path)
+        (tmp_path / "m.py").write_text("def old_fn():\n    return 1\n")
+        _run(["git", "add", "."], tmp_path)
+        _run(["git", "commit", "-m", "v1"], tmp_path)
+        _run(["git", "rm", "m.py"], tmp_path)
+        _run(["git", "commit", "-m", "delete"], tmp_path)
+        (tmp_path / "m.py").write_text("")
+        _run(["git", "add", "m.py"], tmp_path)
+        _run(["git", "commit", "-m", "create empty"], tmp_path)
+        (tmp_path / "m.py").write_text("def old_fn():\n    return 2\n")
+        _run(["git", "commit", "-am", "populate"], tmp_path)
+
+        result = xray_file(tmp_path, "m.py", days=365)
+
+        assert result.revisions_analyzed == 1
+        assert [(f.name, f.revisions) for f in result.functions] == [("old_fn", 1)]
+
+    def test_javascript_and_typescript_are_xrayed_via_custom_xfuncname(self, tmp_path):
+        _run(["git", "init", "-b", "main"], tmp_path)
+        _run(["git", "config", "user.email", "t@example.com"], tmp_path)
+        _run(["git", "config", "user.name", "Tester"], tmp_path)
+        (tmp_path / "app.ts").write_text(
+            "export function processOrder(x: number) {\n  return x + 1;\n}\n"
+        )
+        _run(["git", "add", "."], tmp_path)
+        _run(["git", "commit", "-m", "init"], tmp_path)
+        (tmp_path / "app.ts").write_text(
+            "export function processOrder(x: number) {\n  return x + 2;\n}\n"
+        )
+        _run(["git", "commit", "-am", "update"], tmp_path)
+
+        result = xray_file(tmp_path, "app.ts", days=365)
+
+        assert result.skipped is None
+        assert result.revisions_analyzed == 2
+        assert any("processOrder" in f.name for f in result.functions)

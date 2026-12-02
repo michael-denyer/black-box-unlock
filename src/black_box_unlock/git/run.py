@@ -24,10 +24,31 @@ def _run(cmd: list[str], *, text: bool, stdin: bytes | None = None) -> subproces
 def _git_command(repo_path: Path, args: list[str], config: list[str] | None = None) -> list[str]:
     if not (repo_path / ".git").exists():
         raise NotAGitRepoError(f"Not a git repository: {repo_path}")
-    cmd = ["git", "-c", "core.quotePath=false"]
+    cmd = [
+        "git",
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+    ]
     for setting in config or []:
         cmd += ["-c", setting]
     return [*cmd, "-C", str(repo_path), *args]
+
+
+def resolve_repo_root(path: Path) -> Path:
+    """Return the repository root for path, supporting subdirectories and linked worktrees.
+
+    Fast-paths an existing repository root so unit tests with synthetic ``.git``
+    directories do not shell out unnecessarily.
+    """
+    if (path / ".git").exists():
+        return path
+    return repo_toplevel(path.resolve())
 
 
 def repo_toplevel(path: Path) -> Path:
@@ -117,6 +138,67 @@ def head_paths(repo_path: Path, rev: str = "HEAD") -> frozenset[str]:
     """
     output = run_git(repo_path, ["ls-tree", "-r", "--name-only", "--full-tree", rev])
     return frozenset(output.splitlines())
+
+
+def _non_symlink_paths(repo_path: Path, rev: str | None, paths: list[str]) -> list[str]:
+    """Filter paths to regular-file entries at ``rev`` (or the index when ``rev == ""``).
+
+    Symlinks (mode 120000) and submodules (mode 160000) are omitted so callers
+    never score symlink target strings or dereference paths outside the repo.
+    """
+    if rev == "":
+        output = run_git(repo_path, ["ls-files", "-s", "-z"])
+        regular = {
+            entry.split("\t", 1)[1]
+            for entry in output.split("\0")
+            if entry and not entry.startswith(("120000 ", "160000 "))
+        }
+    else:
+        target = rev or "HEAD"
+        output = run_git(
+            repo_path,
+            ["ls-tree", "-r", "--full-tree", "-z", target],
+            tolerate_unborn=True,
+        )
+        regular = {
+            entry.split("\t", 1)[1]
+            for entry in output.split("\0")
+            if entry and not entry.startswith(("120000 ", "160000 "))
+        }
+    return [path for path in paths if path in regular]
+
+
+def read_git_blobs(repo_path: Path, rev: str, paths: list[str]) -> dict[str, str]:
+    """Batch-read regular-file blobs at ``rev`` (or ``""`` for the git index).
+
+    Missing paths, trees, symlinks (mode 120000), and submodules are omitted.
+    """
+    if not paths:
+        return {}
+    try:
+        regular_paths = _non_symlink_paths(repo_path, rev, paths)
+    except subprocess.CalledProcessError:
+        return {}
+    if not regular_paths:
+        return {}
+    output = run_git_bytes(
+        repo_path,
+        ["cat-file", "--batch"],
+        stdin="".join(f"{rev}:{path}\n" for path in regular_paths).encode(),
+    )
+    contents: dict[str, str] = {}
+    pos = 0
+    for path in regular_paths:
+        newline = output.index(b"\n", pos)
+        header = output[pos:newline].decode(errors="ignore")
+        pos = newline + 1
+        if header.endswith(" missing"):
+            continue
+        kind, size = header.split(" ")[1:]
+        if kind == "blob":
+            contents[path] = output[pos : pos + int(size)].decode(errors="ignore")
+        pos += int(size) + 1
+    return contents
 
 
 def relative_to_repo(repo_path: Path, file_path: str) -> str:

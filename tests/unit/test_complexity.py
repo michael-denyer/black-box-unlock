@@ -18,8 +18,33 @@ class TestIndentationComplexityLines:
     def test_tabs_expand(self):
         assert indentation_complexity_lines(["\tx = 1"]) == 1.0
 
+    def test_two_space_indentation_auto_detected(self):
+        lines = [
+            "export function run() {",
+            "  const a = 1;",
+            "  if (a) {",
+            "    return a;",
+            "  }",
+            "}",
+        ]
+        assert indentation_complexity_lines(lines) == 5.0
+
 
 class TestIndentationComplexity:
+    def test_symlink_scores_zero_without_reading_external_target(self, tmp_path):
+        outside = tmp_path / "secret.py"
+        outside.write_text("        deep = 1\n" * 20)
+        link = tmp_path / "link.py"
+        link.symlink_to(outside)
+
+        assert indentation_complexity(link) == 0.0
+
+    def test_pnpm_lock_scores_zero(self, tmp_path):
+        f = tmp_path / "pnpm-lock.yaml"
+        f.write_text("lockfileVersion: 9\npackages:\n  pkg:\n    version: 1\n")
+
+        assert indentation_complexity(f) == 0.0
+
     def test_flat_file_has_zero_complexity(self, tmp_path):
         f = tmp_path / "flat.py"
         f.write_text("a = 1\nb = 2\n")

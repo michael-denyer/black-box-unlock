@@ -10,11 +10,11 @@ from collections import Counter
 
 from .log import Commit
 
-REVERT_PATTERN = re.compile(r"\brevert\b", re.IGNORECASE)
+REVERT_PATTERN = re.compile(r"^revert(?:\(.+?\))?(?:\b|:)", re.IGNORECASE)
 
 # why: feat is excluded because a feature commit mentioning a defect noun is about its subject, not a repair; perf is deliberately NOT excluded because perf commits are often real defect repairs.
 NON_DEFECT_PREFIX = re.compile(
-    r"^(docs|style|test|chore|ci|build|refactor|feat)(\(.+?\))?:",
+    r"^(docs|style|test|chore|ci|build|refactor|feat)(\(.+?\))?!?\s*:",
     re.IGNORECASE,
 )
 

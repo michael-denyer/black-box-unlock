@@ -3,16 +3,18 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..analysis import SHALLOW_CLONE_WARNING, run_analysis
+from ..analysis import SHALLOW_CLONE_WARNING, ComplexitySource, run_analysis
+from ..core.exceptions import NotAGitRepoError
 from ..core.models import SignalStatus
 from ..git.changes import (
     BaseProvenance,
     ChangeKind,
     ChangeProvenance,
     ChangeSet,
+    StagedChange,
     collect_change_set,
 )
-from ..git.run import is_shallow
+from ..git.run import is_shallow, resolve_repo_root
 from .models import ChangeReviewRequest, ChangeReviewResult, NoChanges
 from .resolve import resolve_review_settings
 from .rules import project_change_review
@@ -37,12 +39,16 @@ def run_change_review(
     request: ChangeReviewRequest,
 ) -> ChangeReviewResult:
     """Collect the selected change and analyze it afresh."""
-    settings = resolve_review_settings(repo_path, request)
+    try:
+        repo_root = resolve_repo_root(repo_path)
+    except NotAGitRepoError:
+        repo_root = repo_path
+    settings = resolve_review_settings(repo_root, request)
     policy = settings.parameters
-    change_set = collect_change_set(repo_path, request.selector)
+    change_set = collect_change_set(repo_root, request.selector)
     if not change_set.paths:
         return NoChanges(
-            repo=repo_path.resolve().name,
+            repo=repo_root.name,
             generated_at=datetime.now(timezone.utc),
             provenance=change_set.provenance,
             parameters=policy,
@@ -51,8 +57,11 @@ def run_change_review(
     current_paths = frozenset(
         change.path for change in change_set.paths if change.kind is not ChangeKind.deleted
     )
+    complexity_source: ComplexitySource = (
+        "index" if isinstance(request.selector, StagedChange) else "working_tree"
+    )
     analysis = run_analysis(
-        repo_path,
+        repo_root,
         days=policy.days,
         include_ci=policy.include_ci,
         xray_top=0,
@@ -61,11 +70,12 @@ def run_change_review(
         ensure_paths=current_paths,
         path_aliases=_change_renames(change_set),
         rev=_history_end(change_set.provenance),
+        complexity_source=complexity_source,
     )
     return project_change_review(
         change_set,
         analysis,
         policy,
         path_role_rules=settings.config.path_roles,
-        warnings=[SHALLOW_CLONE_WARNING] if is_shallow(repo_path) else [],
+        warnings=[SHALLOW_CLONE_WARNING] if is_shallow(repo_root) else [],
     )

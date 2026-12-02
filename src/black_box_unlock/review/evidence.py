@@ -68,6 +68,7 @@ def coupling_evidence(
             coupled_path_revisions=info.coupled_file_revisions,
             coupling_ratio=info.ratio,
             changed_to_coupled_rate=info.rate_to_partner,
+            rate_lower_bound=info.rate_lower_bound,
             ratio_lower_bound=coupling.ratio_lower_bound,
             coupled_path_is_changed=info.file in selected_paths,
         )
@@ -76,9 +77,9 @@ def coupling_evidence(
     return sorted(
         evidence,
         key=lambda item: (
-            -item.ratio_lower_bound,
+            -item.rate_lower_bound,
             -item.shared_revisions,
-            -item.coupling_ratio,
+            -item.changed_to_coupled_rate,
             item.changed_path,
             item.coupled_path,
         ),

@@ -47,6 +47,26 @@ class TestPythonSpans:
         with pytest.raises(SyntaxError):
             python_spans("def broken(:\n")
 
+    def test_property_getter_setter_and_deleter_stay_distinct(self):
+        src = (
+            "class Box:\n"
+            "    @property\n"
+            "    def val(self):\n"
+            "        return self._v\n\n"
+            "    @val.setter\n"
+            "    def val(self, v):\n"
+            "        self._v = v\n\n"
+            "    @val.deleter\n"
+            "    def val(self):\n"
+            "        del self._v\n"
+        )
+        spans = {s.name: (s.start, s.end) for s in python_spans(src)}
+        assert spans == {
+            "Box.val": (2, 4),
+            "Box.val.setter": (6, 8),
+            "Box.val.deleter": (10, 12),
+        }
+
 
 class TestSpanAt:
     def test_innermost_span_wins(self):

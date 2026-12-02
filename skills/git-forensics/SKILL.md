@@ -10,9 +10,9 @@ Always get your data from the bbu tool. Never hand-roll git statistics:
 - CLI: `bbu analyze-repo --output=json [--days=N] [--no-ci] [--repo PATH]`
 - Change review: `bbu review-change --base REF`, `--staged`, or
   `--working-tree`; add `--profile NAME` for project policy
-- MCP tools (when the black-box-unlock server is connected): get_hotspots,
-  get_file_forensics, get_coupled_files, get_ownership, get_ci_failures,
-  get_flaky_steps, xray_file, review_change.
+- MCP tools (when the black-box-unlock server is connected): get_repo_overview,
+  get_hotspots, get_file_forensics, get_coupled_files, get_ownership,
+  get_ci_failures, get_flaky_steps, xray_file, review_change.
 
 Interpretation rules:
 
@@ -23,8 +23,9 @@ Interpretation rules:
   `rate_to_partner` is the share of the edited file's
   revisions that also touched the partner. Always report the raw counts with
   the rate.
-- Ownership is `owned`, `shared`, or `diffuse`. Only `diffuse` (more than
-  three authors, no one holding half) is a coordination risk.
+- Ownership is `owned`, `shared`, `diffuse`, or `unowned` (bot-only). Only
+  `diffuse` (more than three authors, no one holding half) is a coordination
+  risk.
 - bugfix_commits concentrated in few files confirms the defect-cluster
   hypothesis; cross-reference with hotspot rank.
 - build_failures and flaky steps point at fragile integration points. A path

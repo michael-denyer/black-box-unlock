@@ -84,7 +84,44 @@ _TEST_SEGMENTS = frozenset({"test", "tests", "spec", "specs", "__tests__"})
 _TOP_LEVEL_DOC_DIRS = frozenset({"doc", "docs", "documentation"})
 _MIGRATION_SEGMENTS = frozenset({"migration", "migrations"})
 _GENERATED_SEGMENTS = frozenset({"generated", "vendor", "node_modules"})
-_TOP_LEVEL_CONFIG_DIRS = frozenset({"config", "hooks", ".githooks", ".claude-plugin", ".github"})
+_GENERATED_NAMES = frozenset(
+    {
+        "cargo.lock",
+        "composer.lock",
+        "flake.lock",
+        "gemfile.lock",
+        "go.sum",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "poetry.lock",
+        "uv.lock",
+        "yarn.lock",
+    }
+)
+_TOP_LEVEL_CONFIG_DIRS = frozenset(
+    {
+        "config",
+        "hooks",
+        ".githooks",
+        ".claude-plugin",
+        ".codex-plugin",
+        ".agents",
+        ".github",
+    }
+)
+_CONFIG_NAMES = frozenset(
+    {
+        "composer.json",
+        "dockerfile",
+        "jsconfig.json",
+        "makefile",
+        "mcp.json",
+        "package.json",
+        "plugin.json",
+        "pyproject.toml",
+        "tsconfig.json",
+    }
+)
 _TEST_NAMES = frozenset({"conftest.py"})
 _TEST_NAME_PATTERN = re.compile(r".*[_.](?:test|tests|spec)\.[^.]+")
 _TEST_CLASS_PATTERN = re.compile(
@@ -94,19 +131,30 @@ _DOC_SUFFIXES = frozenset({".md", ".mdx", ".rst", ".adoc"})
 _CONFIG_SUFFIXES = frozenset({".toml", ".yaml", ".yml", ".ini", ".cfg"})
 _SOURCE_SUFFIXES = frozenset(
     {
+        ".bash",
         ".c",
         ".cc",
+        ".cjs",
         ".cpp",
         ".cs",
         ".css",
+        ".cts",
+        ".dart",
+        ".ex",
+        ".exs",
         ".go",
         ".htm",
         ".html",
+        ".ipynb",
         ".java",
         ".js",
         ".jsx",
         ".kt",
+        ".m",
+        ".mjs",
+        ".mts",
         ".php",
+        ".pl",
         ".py",
         ".rb",
         ".rs",
@@ -114,6 +162,7 @@ _SOURCE_SUFFIXES = frozenset(
         ".scss",
         ".sh",
         ".sql",
+        ".svelte",
         ".swift",
         ".ts",
         ".tsx",
@@ -137,14 +186,15 @@ def classify_path_role(
     top_level_dir = candidate.parts[0].lower() if len(candidate.parts) > 1 else ""
     suffix = candidate.suffix.lower()
 
-    if lowered_parts & _TEST_SEGMENTS or name.startswith(("test_", "test.", "spec_")):
-        return PathRoleClassification(role=PathRole.test, rule="test-path")
     if top_level_dir in _TOP_LEVEL_DOC_DIRS or suffix in _DOC_SUFFIXES:
         return PathRoleClassification(role=PathRole.docs, rule="docs-path")
+    if lowered_parts & _TEST_SEGMENTS or name.startswith(("test_", "test.", "spec_")):
+        return PathRoleClassification(role=PathRole.test, rule="test-path")
     if lowered_parts & _MIGRATION_SEGMENTS:
         return PathRoleClassification(role=PathRole.migration, rule="migration-path")
     if (
         lowered_parts & _GENERATED_SEGMENTS
+        or name in _GENERATED_NAMES
         or suffix in {".lock", ".map"}
         or name.endswith((".min.js", ".min.css"))
     ):
@@ -152,7 +202,7 @@ def classify_path_role(
     if (
         top_level_dir in _TOP_LEVEL_CONFIG_DIRS
         or suffix in _CONFIG_SUFFIXES
-        or name in {"dockerfile", "makefile", "pyproject.toml", "package.json"}
+        or name in _CONFIG_NAMES
     ):
         return PathRoleClassification(role=PathRole.config, rule="config-path")
     if suffix in _SOURCE_SUFFIXES:

@@ -111,6 +111,16 @@ class TestIsBugfixMessage:
     def test_correction_noun_detected(self):
         assert is_bugfix_message("applied a correction to the totals") is True
 
+    def test_breaking_change_feat_bang_excluded(self):
+        assert is_bugfix_message("feat!: drop broken v1 endpoint") is False
+        assert is_bugfix_message("refactor(api)!: remove faulty flag") is False
+
+    def test_non_defect_commits_mentioning_revert_excluded(self):
+        assert is_bugfix_message("docs: explain how to revert a migration") is False
+        assert is_bugfix_message("feat(ui): add revert button for draft edits") is False
+        assert is_bugfix_message("test: verify revert handling on error") is False
+        assert is_bugfix_message("revert: undo bad deploy") is True
+
 
 class TestBugfixCounts:
     def test_counts_bugfix_commits_per_file(self):

@@ -17,8 +17,11 @@ Review the change that is about to ship:
    - Use `--profile NAME` when `.bbu.toml` defines a profile for this review.
    - Use `--include-ci` only when failed GitHub workflow evidence is useful.
 2. Report the returned `actions` in order. Preserve the exact paths, raw
-   revision counts, directional coupling rate, and `rate_lower_bound`, the
-   95% lower bound of the edited file's directional rate.
+   revision counts, directional coupling rate, `rate_lower_bound` (the 95%
+   lower bound of the edited file's directional rate), and any
+   `recent_shared_commits` SHAs (inspect with `git show <sha>` when deciding
+   whether a coupled partner needs the same edit) or `related_test_paths` on
+   `add_or_update_tests`.
 3. Treat an empty action list as a valid clean result. Do not invent extra
    recommendations or turn the evidence into a composite risk score. If
    `omitted_actions` is non-zero, say how many candidates the cap dropped.

@@ -7,7 +7,13 @@ from ..core.models import AnalysisResult
 from ..git.changes import ChangeKind, ChangeSet
 from ..git.ownership import OwnershipRisk, ownership_risk
 from ..path_roles import PathRole, PathRoleRule
-from .evidence import ci_failure_evidence, coupling_evidence, empty_forensics, file_evidence
+from .evidence import (
+    ci_failure_evidence,
+    coupling_evidence,
+    empty_forensics,
+    file_evidence,
+    related_tests_by_source,
+)
 from .models import (
     MAX_REVIEW_COUPLINGS,
     AddOrUpdateTestsAction,
@@ -37,6 +43,7 @@ class ReviewFacts:
     couplings: list[CouplingEvidence]
     analysis: AnalysisResult
     parameters: ReviewParameters
+    related_tests: dict[str, frozenset[str]]
 
 
 def check_coupled_paths(facts: ReviewFacts) -> ReviewAction | None:
@@ -60,16 +67,45 @@ def add_or_update_tests(facts: ReviewFacts) -> ReviewAction | None:
         if file.evidence.role.role in {PathRole.source, PathRole.migration}
         and file.change.kind is not ChangeKind.deleted
     )
+    if not source_paths:
+        return None
     test_paths = sorted(
         file.change.path
         for file in facts.files
         if file.evidence.role.role is PathRole.test and file.change.kind is not ChangeKind.deleted
     )
-    if not source_paths or test_paths:
+    if not test_paths:
+        related = sorted(
+            {test for source in source_paths for test in facts.related_tests.get(source, ())}
+        )
+        return AddOrUpdateTestsAction(
+            message="Confirm the changed source behavior is covered by tests.",
+            evidence=TestGapEvidence(
+                source_paths=source_paths,
+                changed_test_paths=test_paths,
+                related_test_paths=related,
+            ),
+        )
+
+    changed_tests = set(test_paths)
+    uncovered_sources: list[str] = []
+    untouched_related: set[str] = set()
+    for source in source_paths:
+        candidates = facts.related_tests.get(source)
+        if not candidates or (candidates & changed_tests):
+            continue
+        uncovered_sources.append(source)
+        untouched_related.update(candidates)
+
+    if not uncovered_sources:
         return None
     return AddOrUpdateTestsAction(
-        message="Confirm the changed source behavior is covered by tests.",
-        evidence=TestGapEvidence(source_paths=source_paths, changed_test_paths=test_paths),
+        message="Confirm whether changed source files need updates to their related tests.",
+        evidence=TestGapEvidence(
+            source_paths=uncovered_sources,
+            changed_test_paths=test_paths,
+            related_test_paths=sorted(untouched_related),
+        ),
     )
 
 
@@ -138,6 +174,7 @@ def project_change_review(
     parameters: ReviewParameters,
     path_role_rules: tuple[PathRoleRule, ...] = (),
     warnings: list[str] | None = None,
+    repo_paths: frozenset[str] | None = None,
 ) -> ChangeReviewResult:
     """Purely join selected paths, repository facts, and bounded action policy."""
     if not change_set.paths:
@@ -150,22 +187,45 @@ def project_change_review(
         )
 
     by_path = {file.path: file for file in analysis.files}
+    files = [
+        ChangedFileReview(
+            change=change,
+            evidence=file_evidence(
+                change.path,
+                by_path.get(change.path) or empty_forensics(change.path, path_role_rules),
+                path_role_rules,
+            ),
+        )
+        for change in change_set.paths
+    ]
+    couplings = coupling_evidence(change_set, analysis, parameters, path_role_rules)
+    known_paths = (
+        repo_paths
+        if repo_paths is not None
+        else frozenset(
+            {file.path for file in analysis.files}
+            | {change.path for change in change_set.paths if change.kind is not ChangeKind.deleted}
+        )
+    )
+    changed_sources = sorted(
+        file.change.path
+        for file in files
+        if file.evidence.role.role in {PathRole.source, PathRole.migration}
+        and file.change.kind is not ChangeKind.deleted
+    )
     facts = ReviewFacts(
         change_set=change_set,
-        files=[
-            ChangedFileReview(
-                change=change,
-                evidence=file_evidence(
-                    change.path,
-                    by_path.get(change.path) or empty_forensics(change.path, path_role_rules),
-                    path_role_rules,
-                ),
-            )
-            for change in change_set.paths
-        ],
-        couplings=coupling_evidence(change_set, analysis, parameters, path_role_rules),
+        files=files,
+        couplings=couplings,
         analysis=analysis,
         parameters=parameters,
+        related_tests=related_tests_by_source(
+            changed_sources,
+            change_set,
+            couplings,
+            known_paths,
+            path_role_rules,
+        ),
     )
     actions = [action for rule in RULES if (action := rule(facts)) is not None]
     kept_actions = actions[: parameters.max_actions]

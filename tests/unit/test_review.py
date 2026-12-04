@@ -594,3 +594,236 @@ def test_staged_review_reads_complexity_from_git_index(tmp_path):
     result = run_change_review(repo, ChangeReviewRequest(selector=StagedChange()))
 
     assert result.files[0].evidence.complexity == 6.0
+
+
+def test_coupling_evidence_carries_recent_shared_commit_shas():
+    analysis = _analysis()
+    analysis.couplings[0] = analysis.couplings[0].model_copy(
+        update={"recent_shared_commits": ["sha-newest", "sha-older"]}
+    )
+
+    result = project_change_review(_change_set("src/a.py"), analysis, ReviewParameters())
+
+    assert isinstance(result, ChangeReview)
+    assert result.couplings[0].recent_shared_commits == ["sha-newest", "sha-older"]
+    action = next(a for a in result.actions if a.kind == "check_coupled_paths")
+    assert action.evidence[0].recent_shared_commits == ["sha-newest", "sha-older"]
+
+
+def test_unrelated_test_change_does_not_suppress_source_with_untouched_coupled_test():
+    analysis = _analysis()
+    analysis.files.extend(
+        [
+            FileForensics(
+                path="src/b.py",
+                path_role=PathRole.source,
+                commits=5,
+                lines_changed=40,
+                complexity=4,
+                authors=["a@example.com"],
+                coupled_with=[],
+            ),
+            FileForensics(
+                path="tests/test_b.py",
+                path_role=PathRole.test,
+                commits=5,
+                lines_changed=40,
+                complexity=2,
+                authors=["a@example.com"],
+                coupled_with=[],
+            ),
+        ]
+    )
+
+    result = project_change_review(
+        _change_set("src/a.py", "src/b.py", "tests/test_b.py"),
+        analysis,
+        ReviewParameters(),
+    )
+
+    assert isinstance(result, ChangeReview)
+    test_action = next(a for a in result.actions if a.kind == "add_or_update_tests")
+    assert test_action.evidence.source_paths == ["src/a.py"]
+    assert test_action.evidence.changed_test_paths == ["tests/test_b.py"]
+    assert test_action.evidence.related_test_paths == ["tests/test_a.py"]
+
+
+def test_integration_test_change_does_not_flag_source_without_known_dedicated_test():
+    analysis = _analysis()
+    analysis.couplings = []
+
+    result = project_change_review(
+        _change_set("src/pricing_helper.py", "tests/e2e/test_checkout.py"),
+        analysis,
+        ReviewParameters(),
+        repo_paths=frozenset(
+            {
+                "src/pricing_helper.py",
+                "tests/e2e/test_checkout.py",
+            }
+        ),
+    )
+
+    assert isinstance(result, ChangeReview)
+    assert all(a.kind != "add_or_update_tests" for a in result.actions)
+
+
+def test_mirrored_test_dirs_disambiguate_same_stem_modules():
+    analysis = _analysis()
+    analysis.couplings = []
+    repo_paths = frozenset(
+        {
+            "src/pkg/core/models.py",
+            "src/pkg/review/models.py",
+            "tests/unit/core/test_models.py",
+            "tests/unit/test_review.py",
+        }
+    )
+
+    review_edit = project_change_review(
+        _change_set("src/pkg/review/models.py", "tests/unit/test_review.py"),
+        analysis,
+        ReviewParameters(),
+        repo_paths=repo_paths,
+    )
+    core_edit = project_change_review(
+        _change_set("src/pkg/core/models.py", "tests/unit/test_review.py"),
+        analysis,
+        ReviewParameters(),
+        repo_paths=repo_paths,
+    )
+
+    assert isinstance(review_edit, ChangeReview)
+    assert all(a.kind != "add_or_update_tests" for a in review_edit.actions)
+
+    assert isinstance(core_edit, ChangeReview)
+    test_action = next(a for a in core_edit.actions if a.kind == "add_or_update_tests")
+    assert test_action.evidence.source_paths == ["src/pkg/core/models.py"]
+    assert test_action.evidence.related_test_paths == ["tests/unit/core/test_models.py"]
+
+
+def test_colocated_sibling_tests_match_generic_and_multilang_stems():
+    analysis = _analysis()
+    analysis.couplings = []
+    repo_paths = frozenset(
+        {
+            "src/auth/index.ts",
+            "src/auth/index.test.ts",
+            "pkg/pay/charge.go",
+            "pkg/pay/charge_test.go",
+            "tests/test_other.py",
+        }
+    )
+
+    result = project_change_review(
+        _change_set("src/auth/index.ts", "pkg/pay/charge.go", "tests/test_other.py"),
+        analysis,
+        ReviewParameters(),
+        repo_paths=repo_paths,
+    )
+
+    assert isinstance(result, ChangeReview)
+    test_action = next(a for a in result.actions if a.kind == "add_or_update_tests")
+    assert test_action.evidence.source_paths == ["pkg/pay/charge.go", "src/auth/index.ts"]
+    assert test_action.evidence.related_test_paths == [
+        "pkg/pay/charge_test.go",
+        "src/auth/index.test.ts",
+    ]
+
+
+def test_updating_one_of_multiple_related_tests_covers_the_source_file():
+    analysis = _analysis()
+    analysis.couplings = []
+    repo_paths = frozenset(
+        {
+            "src/billing.py",
+            "tests/unit/test_billing.py",
+            "tests/integration/test_billing.py",
+        }
+    )
+
+    result = project_change_review(
+        _change_set("src/billing.py", "tests/unit/test_billing.py"),
+        analysis,
+        ReviewParameters(),
+        repo_paths=repo_paths,
+    )
+
+    assert isinstance(result, ChangeReview)
+    assert all(a.kind != "add_or_update_tests" for a in result.actions)
+
+
+def test_deleted_related_test_is_not_suggested_as_missing():
+    analysis = _analysis()
+    change_set = ChangeSet(
+        selector=WorkingTreeChange(),
+        provenance=WorkingTreeProvenance(
+            head_oid="abc123",
+            analysed_at=datetime(2026, 7, 30, tzinfo=timezone.utc),
+        ),
+        paths=[
+            ChangedPath(path="src/a.py", kind=ChangeKind.modified),
+            ChangedPath(path="tests/test_a.py", kind=ChangeKind.deleted),
+            ChangedPath(path="tests/test_other.py", kind=ChangeKind.modified),
+        ],
+    )
+
+    result = project_change_review(change_set, analysis, ReviewParameters())
+
+    assert isinstance(result, ChangeReview)
+    assert all(a.kind != "add_or_update_tests" for a in result.actions)
+
+
+def test_run_change_review_surfaces_commit_shas_and_per_file_test_gap(tmp_path):
+    """End-to-end review surfaces real shared SHAs and catches an untouched sibling test."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.email", "dev@example.com")
+    git("config", "user.name", "Dev")
+
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    billing_shas: list[str] = []
+    for i in range(4):
+        (repo / "src" / "auth.py").write_text(f"AUTH = {i}\n")
+        (repo / "tests" / "test_auth.py").write_text(f"assert {i} == {i}\n")
+        git("add", "src/auth.py", "tests/test_auth.py")
+        git("commit", "-m", f"update auth {i}")
+
+        (repo / "src" / "billing.py").write_text(f"BILL = {i}\n")
+        (repo / "tests" / "test_billing.py").write_text(f"assert {i} == {i}\n")
+        git("add", "src/billing.py", "tests/test_billing.py")
+        git("commit", "-m", f"update billing {i}")
+        billing_shas.append(git("rev-parse", "HEAD"))
+
+    # Edit auth + test_auth AND billing (forgetting test_billing)
+    (repo / "src" / "auth.py").write_text("AUTH = 99\n")
+    (repo / "tests" / "test_auth.py").write_text("assert 99 == 99\n")
+    (repo / "src" / "billing.py").write_text("BILL = 99\n")
+
+    result = run_change_review(repo, ChangeReviewRequest(selector=WorkingTreeChange()))
+
+    assert isinstance(result, ChangeReview)
+    coupling = next(
+        c
+        for c in result.couplings
+        if c.changed_path == "src/billing.py" and c.coupled_path == "tests/test_billing.py"
+    )
+    assert coupling.recent_shared_commits == list(reversed(billing_shas[-3:]))
+
+    test_action = next(a for a in result.actions if a.kind == "add_or_update_tests")
+    assert test_action.evidence.source_paths == ["src/billing.py"]
+    assert test_action.evidence.changed_test_paths == ["tests/test_auth.py"]
+    assert test_action.evidence.related_test_paths == ["tests/test_billing.py"]

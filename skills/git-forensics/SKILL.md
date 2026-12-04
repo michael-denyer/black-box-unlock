@@ -22,7 +22,8 @@ Interpretation rules:
   `rate_lower_bound`, the 95% Wilson lower bound of the edited file's rate.
   `rate_to_partner` is the share of the edited file's
   revisions that also touched the partner. Always report the raw counts with
-  the rate.
+  the rate, and use `recent_shared_commits` (up to 3 recent shared SHAs) to
+  verify *why* files co-changed when needed.
 - Ownership is `owned`, `shared`, `diffuse`, or `unowned` (bot-only). Only
   `diffuse` (more than three authors, no one holding half) is a coordination
   risk.

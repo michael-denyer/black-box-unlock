@@ -249,6 +249,13 @@ class TestFetchGitHistory:
         commits = fetch_git_history(tmp_path, days=30)
 
         assert len(commits) == 1
+        head = subprocess.run(
+            ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert commits[0].sha == head
         paths = [f.path for f in commits[0].files]
         assert "café.py" in paths
 
@@ -278,8 +285,9 @@ class TestCommitModel:
         )
 
     def test_defaults_keep_optional_fields_absent(self):
-        """author_email/message/files default empty so non-churn callers can omit them."""
+        """sha/author_email/message/files default empty so non-churn callers can omit them."""
         commit = Commit(timestamp="2026-01-01T10:00:00Z")
+        assert commit.sha == ""
         assert commit.author_email == ""
         assert commit.message == ""
         assert commit.files == []

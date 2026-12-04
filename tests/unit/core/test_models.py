@@ -61,6 +61,7 @@ class TestCouplingEvidence:
             co_change_count=11,
             commits_a=13,
             commits_b=12,
+            recent_shared_commits=["sha-3", "sha-2", "sha-1"],
         )
 
         info = coupling_info_for(coupling, "tests/test_a.py")
@@ -70,6 +71,7 @@ class TestCouplingEvidence:
         assert info.file_revisions == 12
         assert info.coupled_file_revisions == 13
         assert info.rate_lower_bound == wilson_lower_bound(11, 12)
+        assert info.recent_shared_commits == ["sha-3", "sha-2", "sha-1"]
 
     def test_rejects_impossible_coupling_counts(self):
         with pytest.raises(ValueError, match="co-change count exceeds"):

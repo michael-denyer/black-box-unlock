@@ -14,7 +14,7 @@ from ..git.changes import (
     StagedChange,
     collect_change_set,
 )
-from ..git.run import is_shallow, resolve_repo_root
+from ..git.run import head_oid, head_paths, is_shallow, resolve_repo_root
 from .models import ChangeReviewRequest, ChangeReviewResult, NoChanges
 from .resolve import resolve_review_settings
 from .rules import project_change_review
@@ -32,6 +32,29 @@ def _change_renames(change_set: ChangeSet) -> dict[str, str]:
 def _history_end(provenance: ChangeProvenance) -> str | None:
     """End base-mode history at the merge base so the branch is not its own evidence."""
     return provenance.merge_base_oid if isinstance(provenance, BaseProvenance) else None
+
+
+def _current_repo_paths(
+    repo_root: Path,
+    change_set: ChangeSet,
+    current_paths: frozenset[str],
+) -> frozenset[str]:
+    """Current non-deleted paths in the repository, tolerating unborn HEAD."""
+    rev = _history_end(change_set.provenance) or "HEAD"
+    if head_oid(repo_root, rev) is None:
+        return current_paths
+    gone_paths = frozenset(
+        path
+        for change in change_set.paths
+        for path in (
+            (change.path,)
+            if change.kind is ChangeKind.deleted
+            else (change.previous_path,)
+            if change.kind is ChangeKind.renamed and change.previous_path is not None
+            else ()
+        )
+    )
+    return (head_paths(repo_root, rev) | current_paths) - gone_paths
 
 
 def run_change_review(
@@ -78,4 +101,5 @@ def run_change_review(
         policy,
         path_role_rules=settings.config.path_roles,
         warnings=[SHALLOW_CLONE_WARNING] if is_shallow(repo_root) else [],
+        repo_paths=_current_repo_paths(repo_root, change_set, current_paths),
     )

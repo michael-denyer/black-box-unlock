@@ -77,13 +77,15 @@ class CouplingEvidence(BaseModel):
     rate_lower_bound: float = Field(default=0.0, ge=0.0, le=1.0)
     ratio_lower_bound: float = Field(ge=0.0, le=1.0)
     coupled_path_is_changed: bool
+    recent_shared_commits: list[str] = Field(default_factory=list)
 
 
 class TestGapEvidence(BaseModel):
-    """Selected source paths with no selected test path."""
+    """Selected source paths lacking a corresponding test update."""
 
     source_paths: list[str] = Field(min_length=1)
     changed_test_paths: list[str]
+    related_test_paths: list[str] = Field(default_factory=list)
     role_classifier_version: Literal[2] = 2
 
 

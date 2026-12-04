@@ -19,6 +19,9 @@ HIGH_RISK_AUTHOR_THRESHOLD = 3
 DOMINANT_AUTHOR_SHARE = 0.5
 """A main author holding at least this share of non-bot commits keeps a many-author file out of diffuse."""
 
+MAX_COUPLING_SAMPLE_COMMITS = 3
+"""Maximum recent shared commit SHAs attached to one coupling pair as verifiable evidence."""
+
 
 def is_diffuse(author_count: int, main_author_share: float) -> bool:
     """The one rule behind ``is_high_risk``, the HTML badge, and ``ownership_risk``."""
@@ -122,6 +125,7 @@ class TemporalCoupling(BaseModel):  # [4a.1] File pair co-change
     co_change_count: int = Field(ge=0)
     commits_a: int = Field(ge=0)
     commits_b: int = Field(ge=0)
+    recent_shared_commits: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def co_changes_fit_revision_counts(self) -> "TemporalCoupling":
@@ -199,6 +203,7 @@ class CouplingInfo(BaseModel):
     file_revisions: int = Field(default=0, ge=0)
     coupled_file_revisions: int = Field(default=0, ge=0)
     rate_lower_bound: float = Field(default=0.0, ge=0.0, le=1.0)
+    recent_shared_commits: list[str] = Field(default_factory=list)
 
     @computed_field
     @property
@@ -226,6 +231,7 @@ def coupling_info_for(coupling: TemporalCoupling, file_path: str) -> CouplingInf
         file_revisions=file_revisions,
         coupled_file_revisions=partner_revisions,
         rate_lower_bound=wilson_lower_bound(coupling.co_change_count, file_revisions),
+        recent_shared_commits=list(coupling.recent_shared_commits),
     )
 
 

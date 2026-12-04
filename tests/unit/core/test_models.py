@@ -296,6 +296,12 @@ class TestFlakyStepStatsInvariant:
         with pytest.raises(ValueError):
             FlakyStepStats(**self._fields(flaky_count=-1))
 
+    def test_has_no_nondeterministic_is_active_field(self):
+        from black_box_unlock.core.models import FlakyStepStats
+
+        stats = FlakyStepStats(**self._fields())
+        assert "is_active" not in stats.model_dump(mode="json")
+
 
 class TestFunctionCoupling:
     def test_ratio_uses_min_revisions(self):
@@ -317,6 +323,14 @@ class TestFunctionCoupling:
             function_a="a", function_b="b", shared_revisions=0, revisions_a=0, revisions_b=5
         )
         assert c.coupling_ratio == 0.0
+
+    def test_rejects_shared_revisions_exceeding_either_function(self):
+        from black_box_unlock.core.models import FunctionCoupling
+
+        with pytest.raises(ValueError, match="shared_revisions"):
+            FunctionCoupling(
+                function_a="a", function_b="b", shared_revisions=5, revisions_a=1, revisions_b=10
+            )
 
     def test_filexray_coupling_defaults_empty(self):
         from black_box_unlock.core.models import FileXRay

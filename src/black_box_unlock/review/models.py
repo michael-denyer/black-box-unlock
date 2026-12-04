@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field
 
 from ..config import ReviewOverrides
 from ..core.models import CouplingPolicy, SignalStatus
@@ -47,12 +47,12 @@ class FileEvidence(BaseModel):
 
     path: str
     role: PathRoleClassification
-    commits: int = Field(ge=0)
-    complexity: float = Field(ge=0)
-    bugfix_commits: int = Field(ge=0)
-    author_count: int = Field(ge=0)
+    commits: int = Field(default=0, ge=0)
+    complexity: float = Field(default=0.0, ge=0)
+    bugfix_commits: int = Field(default=0, ge=0)
+    author_count: int = Field(default=0, ge=0)
     main_author_share: float = Field(default=0.0, ge=0.0, le=1.0)
-    build_failures: int = Field(ge=0)
+    build_failures: int = Field(default=0, ge=0)
 
 
 class ChangedFileReview(BaseModel):
@@ -162,16 +162,14 @@ class ChangeReview(BaseModel):
     couplings: list[CouplingEvidence] = Field(max_length=MAX_REVIEW_COUPLINGS)
     actions: list[ReviewAction] = Field(max_length=3)
     omitted_actions: int = Field(default=0, ge=0)
+    omitted_action_kinds: list[ActionKind] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     ci_status: SignalStatus
-    _evaluated_action_kinds: tuple[ActionKind, ...] = PrivateAttr(default=())
 
     @property
     def all_action_kinds(self) -> tuple[ActionKind, ...]:
         """All action kinds that fired before ``max_actions`` truncation."""
-        if self._evaluated_action_kinds:
-            return self._evaluated_action_kinds
-        return tuple(action.kind for action in self.actions)
+        return tuple(action.kind for action in self.actions) + tuple(self.omitted_action_kinds)
 
 
 class NoChanges(BaseModel):

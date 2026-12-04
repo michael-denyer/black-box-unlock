@@ -1,6 +1,6 @@
 """Core data models for forensic analysis."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import Enum
 from math import sqrt
 from typing import Literal
@@ -274,9 +274,20 @@ class FunctionCoupling(BaseModel):
 
     function_a: str
     function_b: str
-    shared_revisions: int
-    revisions_a: int
-    revisions_b: int
+    shared_revisions: int = Field(ge=0)
+    revisions_a: int = Field(ge=0)
+    revisions_b: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _shared_within_revisions(self) -> "FunctionCoupling":
+        """Shared revisions cannot exceed either function's own revisions."""
+        bound = min(self.revisions_a, self.revisions_b)
+        if self.shared_revisions > bound:
+            raise ValueError(
+                f"shared_revisions ({self.shared_revisions}) cannot exceed "
+                f"min(revisions_a={self.revisions_a}, revisions_b={self.revisions_b})"
+            )
+        return self
 
     @computed_field
     @property
@@ -403,12 +414,6 @@ class FlakyStepStats(BaseModel):
     def flaky_rate(self) -> float:
         """flaky_runs / runs, over runs in which the step executed."""
         return self.flaky_runs / self.runs if self.runs else 0.0
-
-    @computed_field
-    @property
-    def is_active(self) -> bool:
-        """True if the step ran within the last 7 days."""
-        return (datetime.now(timezone.utc) - self.last_seen).days <= 7
 
 
 class SignalState(str, Enum):

@@ -85,3 +85,25 @@ def test_selector_for_builds_the_selector_a_mode_names():
     assert selector_for("base") == BaseChange()
     assert selector_for("staged", "ignored") == StagedChange()
     assert selector_for("working_tree") == WorkingTreeChange()
+
+
+def test_base_provenance_layers_reflect_include_untracked(tmp_path):
+    from black_box_unlock.git.changes import BaseProvenance, collect_change_set
+    from tests.factories import git_run, init_git_repo
+
+    repo = init_git_repo(tmp_path / "repo")
+    (repo / "a.py").write_text("x = 1\n")
+    git_run(repo, "add", "a.py")
+    git_run(repo, "commit", "-m", "init")
+    (repo / "scratch.py").write_text("y = 2\n")
+
+    with_untracked = collect_change_set(repo, BaseChange(base_ref="HEAD", include_untracked=True))
+    without_untracked = collect_change_set(
+        repo, BaseChange(base_ref="HEAD", include_untracked=False)
+    )
+    assert isinstance(with_untracked.provenance, BaseProvenance)
+    assert isinstance(without_untracked.provenance, BaseProvenance)
+    assert with_untracked.provenance.layers == ("committed", "staged", "unstaged", "untracked")
+    assert without_untracked.provenance.layers == ("committed", "staged", "unstaged")
+    assert [p.path for p in with_untracked.paths] == ["scratch.py"]
+    assert without_untracked.paths == []

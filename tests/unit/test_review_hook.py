@@ -121,3 +121,37 @@ def test_run_analysis_xray_evaluates_at_requested_rev_not_head(tmp_path):
     at_v1 = run_analysis(repo, days=30, include_ci=False, xray_top=1, rev="HEAD~1")
     mod = next(f for f in at_v1.files if f.path == "mod.py")
     assert [fn.name for fn in mod.functions] == ["old_fn"]
+
+
+def test_omitted_action_kinds_round_trip_and_surface_in_blocking_hook(tmp_path):
+    from black_box_unlock.git.changes import StagedChange
+    from black_box_unlock.review import ChangeReview, ChangeReviewRequest, run_change_review
+    from black_box_unlock.review.hook import evaluate_review_hook
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    for i in range(2):
+        (repo / "a.py").write_text(f"a = {i}\n")
+        (repo / "b.py").write_text(f"b = {i}\n")
+        _git(repo, "add", "a.py", "b.py")
+        _git(repo, "commit", "-m", f"fix: bug {i}")
+    (repo / ".bbu.toml").write_text("[profiles.default]\nmax_actions = 1\n")
+    (repo / "a.py").write_text("a = 99\n")
+    _git(repo, "add", "a.py")
+
+    review = run_change_review(repo, ChangeReviewRequest(selector=StagedChange(), include_ci=False))
+    assert isinstance(review, ChangeReview)
+    assert review.omitted_actions >= 1
+    assert "focus_review" in review.omitted_action_kinds
+
+    round_tripped = ChangeReview.model_validate_json(review.model_dump_json())
+    assert round_tripped.all_action_kinds == review.all_action_kinds
+
+    outcome = evaluate_review_hook(
+        repo,
+        "git commit -m 'x'",
+        block_kinds=frozenset({"focus_review"}),
+    )
+    assert outcome is not None
+    assert "focus_review" in outcome.triggered_kinds
+    assert "focus_review" in outcome.summary

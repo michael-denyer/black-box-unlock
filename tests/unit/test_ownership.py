@@ -1,7 +1,5 @@
 """Unit tests for file ownership calculation."""
 
-from datetime import datetime, timezone
-
 import pytest
 
 from black_box_unlock.core.models import FileOwnership
@@ -192,14 +190,10 @@ class TestOwnershipRisk:
 
         assert ownership_risk(ownership) is expected
 
-    def test_orphaned_is_never_returned(self):
-        ownership = FileOwnership(
-            path="a.py",
-            authors=["a@x.com"],
-            commits=1,
-            main_author="a@x.com",
-            main_author_share=1.0,
-            last_active=datetime(2020, 1, 1, tzinfo=timezone.utc),
-        )
-
-        assert ownership_risk(ownership) is not OwnershipRisk.orphaned
+    def test_ownership_risk_enum_contains_only_reachable_values(self):
+        assert {member.value for member in OwnershipRisk} == {
+            "owned",
+            "shared",
+            "diffuse",
+            "unowned",
+        }

@@ -3,9 +3,11 @@
 Run with: bbu-mcp (stdio transport). Register in Claude Code via the
 black-box-unlock plugin or .mcp.json.
 
-Results are cached per (repo, HEAD oid, days, include_ci, hour) in a small LRU,
-so a new commit or a new hour triggers a fresh analysis. Every result carries a
-``provenance`` object saying which HEAD it read and whether the cache served it.
+Offline results are cached per (repo, HEAD oid, days, shallow, config/mailmap,
+hour) in a small LRU, so a new commit, unshallow, config/mailmap edit, or new
+hour triggers a fresh analysis. ``include_ci=True`` and CI-only tools always run
+fresh. Every result carries a ``provenance`` object saying which HEAD it read
+and whether the cache served it.
 """
 
 import functools
@@ -14,6 +16,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
@@ -43,16 +46,20 @@ mcp = MCPServer(
 )  # [1b] MCP server - forensic signals as agent tools
 
 _CACHE_SIZE = 8
-_CacheKey = tuple[
-    str,
-    str | None,
-    int,
-    bool,
-    tuple[int, int] | None,
-    tuple[int, int] | None,
-    int,
-]
-_cache: OrderedDict[_CacheKey, AnalysisResult] = OrderedDict()
+
+
+@dataclass(frozen=True, slots=True)
+class _AnalysisCacheKey:
+    repo_root: str
+    head_oid: str | None
+    days: int
+    shallow: bool
+    config_fingerprint: tuple[int, int] | None
+    mailmap_fingerprint: tuple[int, int] | None
+    hour_bucket: int
+
+
+_cache: OrderedDict[_AnalysisCacheKey, AnalysisResult] = OrderedDict()
 _cache_lock = threading.Lock()
 
 
@@ -102,14 +109,14 @@ def _analysis(repo_path: str, days: int, include_ci: bool = False) -> AnalysisRe
         return run_analysis(root, days=days, include_ci=True, xray_top=0)
     oid = head_oid(root)
     shallow = is_shallow(root) if (root / ".git").exists() else False
-    key: _CacheKey = (
-        str(root),
-        oid,
-        days,
-        shallow,
-        _file_fingerprint(root / CONFIG_FILE_NAME),
-        _file_fingerprint(root / ".mailmap"),
-        _hour_bucket(),
+    key = _AnalysisCacheKey(
+        repo_root=str(root),
+        head_oid=oid,
+        days=days,
+        shallow=shallow,
+        config_fingerprint=_file_fingerprint(root / CONFIG_FILE_NAME),
+        mailmap_fingerprint=_file_fingerprint(root / ".mailmap"),
+        hour_bucket=_hour_bucket(),
     )
     with _cache_lock:
         hit = _cache.get(key)
@@ -206,9 +213,10 @@ def _in_tree(repo_path: str, rel: str) -> bool:
         return False
 
 
-def _no_history(repo_path: str, rel: str, days: int) -> ToolError:
+def _no_history(repo_path: str, rel: str, days: int, *, in_tree: bool | None = None) -> ToolError:
     """Say why a path has no record: absent from the tree, or present but quiet in the window."""
-    if _in_tree(repo_path, rel):
+    present = _in_tree(repo_path, rel) if in_tree is None else in_tree
+    if present:
         return ToolError(f"{rel} exists but has no history in the last {days} days")
     return ToolError(f"{rel} is not in the repository tree")
 
@@ -339,7 +347,6 @@ def get_coupled_files(
     file_path: str,
     repo_path: str = ".",
     days: int = 30,
-    include_ci: bool = False,
 ) -> dict[str, Any]:
     """Files that change together with the given file (hidden dependencies).
 
@@ -354,8 +361,6 @@ def get_coupled_files(
     Returns {"coupled_files": [...], "provenance": {...}}. file_path may be
     repo-relative or absolute inside the repo; an unknown path raises instead
     of returning an empty list.
-
-    Set include_ci=True to include CI build-failure counts; slower, needs gh.
     """
     result = _analysis(repo_path, days, include_ci=False)
     found = _find_file(repo_path, file_path, days, result)
@@ -370,7 +375,6 @@ def get_ownership(
     file_path: str,
     repo_path: str = ".",
     days: int = 30,
-    include_ci: bool = False,
 ) -> dict[str, Any]:
     """Who owns a file, how concentrated that is, and how recently it was touched.
 
@@ -388,14 +392,12 @@ def get_ownership(
     - ``last_active``: ISO time of the latest non-bot commit in the window.
       Use it to ask who to consult. A main author whose last commit is old may
       have left. The window bounds it, so a file untouched all window is
-      absent, and ``orphaned`` is never reported here.
+      absent.
     - ``author_count`` and ``authors``: the raw spread. ``is_high_risk`` is
       true exactly when ``ownership_risk`` is ``diffuse``.
 
     file_path may be repo-relative or absolute inside the repo. The result has
     a ``provenance`` object.
-
-    Set include_ci=True to include CI build-failure counts; slower, needs gh.
     """
     result = _analysis(repo_path, days, include_ci=False)
     f = _find_file(repo_path, file_path, days, result)
@@ -488,8 +490,10 @@ def xray_file(
         rev_cap=revision_cap,
         min_coupling=min_coupling,
     )
-    if result.revisions_analyzed == 0 and (result.skipped is None or not _in_tree(str(root), rel)):
-        raise _no_history(str(root), rel, days)
+    if result.revisions_analyzed == 0:
+        in_tree = _in_tree(str(root), rel)
+        if result.skipped is None or not in_tree:
+            raise _no_history(str(root), rel, days, in_tree=in_tree)
     provenance = build_provenance(root, days, False, oid=head_oid(root))
     return {**result.model_dump(mode="json"), "provenance": provenance.model_dump(mode="json")}
 
@@ -523,11 +527,10 @@ def review_change(
     resolved_mode: ChangeMode = (
         mode if mode is not None else ("base" if base_ref is not None else "working_tree")
     )
-    resolved_base_ref = base_ref if base_ref is not None else "origin/main"
     result = _run_change_review(
         Path(repo_path),
         ChangeReviewRequest(
-            selector=selector_for(resolved_mode, resolved_base_ref),
+            selector=selector_for(resolved_mode, base_ref),
             profile=profile,
             days=days,
             min_coupling=min_coupling,
@@ -546,7 +549,7 @@ def doctor(repo_path: str = ".") -> dict[str, Any]:
     coupling thresholds, or why a hook or tool failed locally. Always runs
     locally with no network calls.
     """
-    return diagnose_repo(Path(repo_path))
+    return diagnose_repo(Path(repo_path)).model_dump(mode="json")
 
 
 def main() -> None:

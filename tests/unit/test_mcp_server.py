@@ -860,12 +860,16 @@ class TestWave1AgentControlHardening:
 
     @patch("black_box_unlock.mcp_server._analysis")
     def test_coupled_files_and_ownership_never_invoke_ci(self, mock_analysis):
-        mock_analysis.return_value = _result()
+        import inspect
 
-        mcp_server.get_coupled_files("src/auth.py", repo_path=".", include_ci=True)
+        mock_analysis.return_value = _result()
+        assert "include_ci" not in inspect.signature(mcp_server.get_coupled_files).parameters
+        assert "include_ci" not in inspect.signature(mcp_server.get_ownership).parameters
+
+        mcp_server.get_coupled_files("src/auth.py", repo_path=".")
         assert mock_analysis.call_args.kwargs["include_ci"] is False
 
-        mcp_server.get_ownership("src/auth.py", repo_path=".", include_ci=True)
+        mcp_server.get_ownership("src/auth.py", repo_path=".")
         assert mock_analysis.call_args.kwargs["include_ci"] is False
 
     def test_review_change_base_ref_selects_base_mode_and_rejects_conflict(self, scratch):

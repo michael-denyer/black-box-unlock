@@ -57,8 +57,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `git mv` renames, and silent non-repo edits.
 - Fixed `review_change` coupling orientation when both sides changed
   (independent of alphabetical directory order), honored `[profiles.default]`
-  without `default_profile`, classified `.mcp.json` as `config`, and synced
-  `skills/*` and `agents/git-forensics.md` with live MCP output keys.
+  without `default_profile`, allowed `--profile default` round-tripping,
+  classified `.mcp.json` as `config`, and synced `skills/*` and
+  `agents/git-forensics.md` with live MCP output keys.
+- Hardened `review-change-hook`, `path_roles`, `spans`, `analysis`,
+  `validation`, `visualization`, and `cicd`: moved `--block-on` validation
+  inside the hook boundary, fixed `git commit -am` / `git add && git commit`
+  inline-staging reviews and flag parsing, added `NotebookEdit` to `hooks.json`,
+  prioritized `generated` before `test`/`migration`, fixed the `spans.py`
+  escaped-newline line-shift bug, aligned `run_analysis(..., rev=...)` X-Ray to
+  `rev`, unified `validation` blob reads on `read_git_blobs` (fixing symlinks),
+  removed duplicate unread `analysis.couplings` from HTML reports, and preserved
+  `gh` stderr diagnostics on CI failures.
+- Performance and contract cleanups: batched `git cat-file --batch` + blob-OID
+  span caching in `git/xray.py` and shared single-pass `ls-tree -z` manifests,
+  replaced quadratic commit-file scans and no-rename DAG passes in `git/log.py`,
+  collapsed warm-cache `coupling-guard-hook` git calls via `status --porcelain=v2`,
+  bypassed full git analysis in `get_ci_failures`/`get_flaky_steps`, parallelized
+  CI job fetches, refactored `spans.py` to a declarative language table, typed
+  `DoctorReport`, made `hook.log` writes atomic with hook tags, serialized
+  `ChangeReview.omitted_action_kinds`, removed dead `include_ci` params from
+  `get_coupled_files`/`get_ownership` and unused `OwnershipRisk.orphaned` /
+  `FlakyStepStats.is_active`, and extracted `hooks.py` + `render_validation_report`.
 
 ## [2.2.0] - 2026-12-04
 

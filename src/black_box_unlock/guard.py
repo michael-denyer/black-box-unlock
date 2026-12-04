@@ -77,23 +77,57 @@ def hook_log_path(path: Path) -> Path:
     return state_dir(repo_toplevel(path)) / HOOK_LOG_FILENAME
 
 
-def record_hook_failure(path: Path, error: Exception) -> None:
-    """Append a timestamped line for a failure the edit hook swallowed. Never raises.
+def _atomic_write_text(target: Path, content: str, *, prefix: str, suffix: str) -> bool:
+    """Atomically write ``content`` to ``target`` via a sibling temp file, refusing symlinks."""
+    if target.parent.is_symlink() or target.is_symlink():
+        logger.warning("refusing to write through a symlink at {}", target)
+        return False
+    target.parent.mkdir(exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            dir=target.parent,
+            prefix=prefix,
+            suffix=suffix,
+            delete=False,
+        ) as temporary:
+            temporary.write(content)
+            temporary_path = Path(temporary.name)
+        os.replace(temporary_path, target)
+        temporary_path = None
+        return True
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
-    The log keeps only the newest HOOK_LOG_MAX_LINES lines.
+
+def record_hook_failure(
+    path: Path,
+    error: Exception,
+    *,
+    hook_name: str = "coupling-guard-hook",
+) -> None:
+    """Append a timestamped line for a failure a hook swallowed. Never raises.
+
+    Uses atomic temp-file replacement and keeps only the newest HOOK_LOG_MAX_LINES lines.
     """
     try:
         log = hook_log_path(path)
         if log.parent.is_symlink() or log.is_symlink():
             return
-        log.parent.mkdir(exist_ok=True)
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         message = " ".join(str(error).split())
         lines = log.read_text().splitlines() if log.exists() else []
-        lines.append(f"{stamp} {type(error).__name__}: {message}")
-        log.write_text("\n".join(lines[-HOOK_LOG_MAX_LINES:]) + "\n")
+        lines.append(f"{stamp} [{hook_name}] {type(error).__name__}: {message}")
+        _atomic_write_text(
+            log,
+            "\n".join(lines[-HOOK_LOG_MAX_LINES:]) + "\n",
+            prefix=".hook-",
+            suffix=".log.tmp",
+        )
     except Exception as log_error:
-        logger.warning("could not record coupling guard hook failure: {}", log_error)
+        logger.warning("could not record {} failure: {}", hook_name, log_error)
 
 
 def last_hook_failure(log: Path) -> str | None:
@@ -159,25 +193,12 @@ def _read_fresh_snapshot(
 
 
 def _write_snapshot(cache: Path, snapshot: CouplingSnapshot) -> None:
-    if cache.parent.is_symlink() or cache.is_symlink():
-        logger.warning("refusing to write coupling cache through a symlink at {}", cache)
-        return
-    cache.parent.mkdir(exist_ok=True)
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            dir=cache.parent,
-            prefix=".cache-",
-            suffix=".json.tmp",
-            delete=False,
-        ) as temporary:
-            temporary.write(snapshot.model_dump_json(indent=2))
-            temporary_path = Path(temporary.name)
-        os.replace(temporary_path, cache)
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+    _atomic_write_text(
+        cache,
+        snapshot.model_dump_json(indent=2),
+        prefix=".cache-",
+        suffix=".json.tmp",
+    )
 
 
 def _load_or_build_cache(

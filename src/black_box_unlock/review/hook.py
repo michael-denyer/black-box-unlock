@@ -224,15 +224,18 @@ def _format_action(action: ReviewAction) -> str:
 def evaluate_review_hook(
     repo_root: Path,
     command: str,
+    *,
+    trigger: BashReviewTrigger | None = None,
+    block_kinds: frozenset[str] = frozenset(),
 ) -> ReviewHookOutcome | None:
     """Run an offline change review for a commit/PR Bash command; return None when clean or N/A."""
-    trigger = detect_bash_trigger(command)
-    if trigger is None:
+    resolved_trigger = trigger if trigger is not None else detect_bash_trigger(command)
+    if resolved_trigger is None:
         return None
 
     review: ChangeReview | None = None
-    if trigger.kind == "pr":
-        base_ref = resolve_pr_base_ref(repo_root, trigger.explicit_base)
+    if resolved_trigger.kind == "pr":
+        base_ref = resolve_pr_base_ref(repo_root, resolved_trigger.explicit_base)
         if base_ref is None:
             return None
         result = run_change_review(
@@ -244,13 +247,13 @@ def evaluate_review_hook(
         )
         if isinstance(result, ChangeReview):
             review = result
-    elif trigger.stages_inline and head_oid(repo_root) is not None:
+    elif resolved_trigger.stages_inline and head_oid(repo_root) is not None:
         combined = run_change_review(
             repo_root,
             ChangeReviewRequest(
                 selector=BaseChange(
                     base_ref="HEAD",
-                    include_untracked=trigger.adds_untracked,
+                    include_untracked=resolved_trigger.adds_untracked,
                 ),
                 include_ci=False,
             ),
@@ -264,7 +267,7 @@ def evaluate_review_hook(
         )
         if isinstance(staged, ChangeReview):
             review = staged
-        elif trigger.stages_inline:
+        elif resolved_trigger.stages_inline:
             working = run_change_review(
                 repo_root,
                 ChangeReviewRequest(selector=WorkingTreeChange(), include_ci=False),
@@ -276,6 +279,9 @@ def evaluate_review_hook(
         return None
 
     lines = [_format_action(action) for action in review.actions]
+    omitted_blocked = [kind for kind in review.omitted_action_kinds if kind in block_kinds]
+    if omitted_blocked:
+        lines.append("Omitted blocking action(s): " + ", ".join(omitted_blocked))
     return ReviewHookOutcome(
         summary="bbu review-change: " + " | ".join(lines),
         triggered_kinds=review.all_action_kinds,

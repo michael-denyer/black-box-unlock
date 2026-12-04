@@ -11,7 +11,7 @@ from loguru import logger
 from pydantic import ValidationError
 from rich.console import Console
 
-from black_box_unlock import __version__, guard, validation
+from black_box_unlock import __version__, guard, hooks, validation
 from black_box_unlock.analysis import SHALLOW_CLONE_WARNING, export_to_json, run_analysis
 from black_box_unlock.config import resolve_coupling_policy
 from black_box_unlock.core.exceptions import (
@@ -23,7 +23,7 @@ from black_box_unlock.core.logging import configure_logging
 from black_box_unlock.doctor import diagnose_repo
 from black_box_unlock.git import xray as xray_mod
 from black_box_unlock.git.changes import ChangeMode, ChangeSelector, selector_for
-from black_box_unlock.git.run import is_shallow, relative_to_repo, repo_toplevel, resolve_repo_root
+from black_box_unlock.git.run import is_shallow, relative_to_repo, resolve_repo_root
 from black_box_unlock.review import ChangeReview, ChangeReviewRequest, run_change_review
 from black_box_unlock.review.hook import detect_bash_trigger, evaluate_review_hook
 from black_box_unlock.visualization.html import generate_html_report
@@ -121,6 +121,13 @@ def _warn_if_shallow(repo_path: Path) -> None:
         logger.warning(SHALLOW_CLONE_WARNING)
 
 
+def _resolve_repo_or_raw(repo: Path) -> Path:
+    try:
+        return resolve_repo_root(repo)
+    except NotAGitRepoError:
+        return repo
+
+
 @app.command()
 def analyze_repo(  # [1a.1] Main analysis command
     days: int = typer.Option(30, min=1, help="Days of git history to analyze"),
@@ -148,10 +155,7 @@ def analyze_repo(  # [1a.1] Main analysis command
     from git history. Based on 'Your Code as a Crime Scene' methodology.
     """
     try:
-        try:
-            repo_path = resolve_repo_root(repo)
-        except NotAGitRepoError:
-            repo_path = repo
+        repo_path = _resolve_repo_or_raw(repo)
         result = run_analysis(
             repo_path,
             days=days,
@@ -180,61 +184,6 @@ def analyze_repo(  # [1a.1] Main analysis command
             print(generate_html_report(result))
 
 
-def _print_hook_context(warnings: list[str], *, event_name: str = "PostToolUse") -> None:
-    """Print Claude Code hook context for warnings; print nothing when there are none."""
-    if warnings:
-        print(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": event_name,
-                        "additionalContext": " ".join(warnings),
-                    }
-                }
-            )
-        )
-
-
-def _enclosing_repo_for_path(raw_path: str) -> Path | None:
-    candidate = Path(raw_path)
-    if not candidate.is_absolute():
-        return None
-    probe = candidate.parent
-    while not probe.exists() and probe != probe.parent:
-        probe = probe.parent
-    if not probe.exists():
-        return None
-    try:
-        return resolve_repo_root(probe)
-    except NotAGitRepoError:
-        return None
-
-
-def _hook_repo_root(raw_path: str, repo: Path, payload_cwd: object) -> Path:
-    """Resolve the repository root for a PostToolUse hook payload.
-
-    Prefer the edited absolute path's enclosing repository when --repo is at its
-    default (handling linked worktrees and multi-repo parent workspaces), or
-    when --repo itself is not a git repository.
-    """
-    if repo == Path("."):
-        from_path = _enclosing_repo_for_path(raw_path)
-        if from_path is not None:
-            return from_path
-        if isinstance(payload_cwd, str) and payload_cwd:
-            try:
-                return resolve_repo_root(Path(payload_cwd))
-            except NotAGitRepoError:
-                pass
-    try:
-        return repo_toplevel(repo.resolve())
-    except NotAGitRepoError:
-        from_path = _enclosing_repo_for_path(raw_path)
-        if from_path is not None:
-            return from_path
-        raise
-
-
 @app.command()
 def coupling_guard(
     file: str = typer.Argument(..., help="Repo-relative path of the edited file"),
@@ -253,10 +202,7 @@ def coupling_guard(
     to say, nothing otherwise. Never fails - a guard must not break an edit.
     """
     try:
-        try:
-            repo_root = resolve_repo_root(repo)
-        except NotAGitRepoError:
-            repo_root = repo
+        repo_root = _resolve_repo_or_raw(repo)
         rel_path = relative_to_repo(repo_root, file)
         warnings = guard.coupling_warnings(
             rel_path, repo_root, resolve_coupling_policy(repo_root, min_ratio=threshold)
@@ -266,7 +212,7 @@ def coupling_guard(
         # log so a permanently-failing guard stays diagnosable instead of silently dead.
         logger.warning("coupling guard skipped for {}: {}", file, e)
         raise typer.Exit(code=0) from None
-    _print_hook_context(warnings)
+    hooks.print_hook_context(warnings)
 
 
 @app.command("coupling-guard-hook", hidden=True)
@@ -279,20 +225,21 @@ def coupling_guard_hook(
     """
     repo_root: Path | None = None
     try:
-        payload = json.loads(sys.stdin.read())
-        tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
-        if not isinstance(tool_input, dict):
+        parsed = hooks.parse_hook_payload(sys.stdin.read())
+        if parsed is None:
             return
+        tool_input, payload_cwd = parsed
         raw_path = tool_input.get("file_path") or tool_input.get("notebook_path")
         if not isinstance(raw_path, str) or not raw_path:
             return
-        payload_cwd = payload.get("cwd")
         candidate_path = (
             str(Path(payload_cwd) / raw_path)
             if isinstance(payload_cwd, str) and payload_cwd and not Path(raw_path).is_absolute()
             else raw_path
         )
-        repo_root = _hook_repo_root(candidate_path, repo, payload_cwd)
+        repo_root = hooks.resolve_hook_repo_root(
+            repo, raw_path=candidate_path, payload_cwd=payload_cwd
+        )
         rel_path = relative_to_repo(repo_root, candidate_path)
         status = guard.working_tree_status(repo_root)
         lookup_path = status.rename_sources.get(rel_path, rel_path)
@@ -308,9 +255,9 @@ def coupling_guard_hook(
         return
     except Exception as error:
         logger.warning("coupling guard hook skipped: {}", error)
-        guard.record_hook_failure(repo_root or repo, error)
+        guard.record_hook_failure(repo_root or repo, error, hook_name="coupling-guard-hook")
         return
-    _print_hook_context(warnings)
+    hooks.print_hook_context(warnings)
 
 
 @app.command("review-change-hook", hidden=True)
@@ -330,31 +277,30 @@ def review_change_hook(
     repo_root: Path | None = None
     try:
         block_kinds = _parse_fail_on(block_on, flag_name="--block-on")
-        payload = json.loads(sys.stdin.read())
-        tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
-        if not isinstance(tool_input, dict):
+        parsed = hooks.parse_hook_payload(sys.stdin.read())
+        if parsed is None:
             return
+        tool_input, payload_cwd = parsed
         command = tool_input.get("command")
-        if not isinstance(command, str) or detect_bash_trigger(command) is None:
+        if not isinstance(command, str):
             return
-        payload_cwd = payload.get("cwd")
-        if repo == Path(".") and isinstance(payload_cwd, str) and payload_cwd:
-            repo_root = resolve_repo_root(Path(payload_cwd))
-        else:
-            repo_root = resolve_repo_root(repo)
-        outcome = evaluate_review_hook(repo_root, command)
+        trigger = detect_bash_trigger(command)
+        if trigger is None:
+            return
+        repo_root = hooks.resolve_hook_repo_root(repo, payload_cwd=payload_cwd)
+        outcome = evaluate_review_hook(repo_root, command, trigger=trigger, block_kinds=block_kinds)
     except (RepositoryPathError, NotAGitRepoError):
         return
     except Exception as error:
         logger.warning("review change hook skipped: {}", error)
-        guard.record_hook_failure(repo_root or repo, error)
+        guard.record_hook_failure(repo_root or repo, error, hook_name="review-change-hook")
         return
     if outcome is None:
         return
     if block_kinds and (block_kinds & set(outcome.triggered_kinds)):
         err_console.print(outcome.summary, markup=False, highlight=False)
         raise typer.Exit(code=2)
-    _print_hook_context([outcome.summary], event_name="PreToolUse")
+    hooks.print_hook_context([outcome.summary], event_name="PreToolUse")
 
 
 @app.command("review-change")
@@ -415,10 +361,7 @@ def review_change_command(
     fail_on_kinds = _parse_fail_on(fail_on)
     try:
         selector = _review_selector(base, staged, working_tree)
-        try:
-            repo_root = resolve_repo_root(repo)
-        except NotAGitRepoError:
-            repo_root = repo
+        repo_root = _resolve_repo_or_raw(repo)
         result = run_change_review(
             repo_root,
             ChangeReviewRequest(
@@ -451,53 +394,9 @@ def doctor(
 ) -> None:
     """Report whether local review dependencies and configuration are available."""
     report = diagnose_repo(repo)
-    print(json.dumps(report, indent=2))
-    if not report["ok"]:
+    print(report.model_dump_json(indent=2))
+    if not report.ok:
         raise typer.Exit(code=1)
-
-
-def _render_validation_report(report: validation.ValidationReport) -> str:
-    """One text block per repo: header line, then one line per ranking method."""
-    header = (
-        f"{report.repo} @ {report.cutoff_sha[:7]} ({report.cutoff:%Y-%m-%d}): "
-        f"universe={report.universe_size} files, "
-        f"{report.test_bugfix_commits} bug-fix commits after the cutoff, "
-        f"{report.test_bugfix_touches} touches on the universe"
-    )
-    if report.insufficient_data:
-        return "\n".join([header, "  insufficient data: " + "; ".join(report.insufficient_reasons)])
-    lines = [f"{header} (coverage {_pct(report.bugfix_coverage)})"]
-    for name, score in report.methods.items():
-        lines.append(
-            f"  {name:<8} rho={_rho(score.spearman)}  top-10% share={_pct(score.top_decile_share)}"
-        )
-    rnd = report.random
-    sd = f" (sd {rnd.top_decile_share_sd:.0%})" if rnd.top_decile_share_sd is not None else ""
-    lines.append(
-        f"  {'random':<8} rho={_rho(rnd.spearman_mean)}  "
-        f"top-10% share={_pct(rnd.top_decile_share_mean)}{sd}  "
-        f"mean of {rnd.draws} draws, seed {rnd.seed}"
-    )
-    lines.append(f"  hotspot share vs random: one-sided permutation {_p_label(report)}")
-    return "\n".join(lines)
-
-
-def _pct(value: float | None) -> str:
-    return f"{value:.0%}" if value is not None else "n/a"
-
-
-def _rho(value: float | None) -> str:
-    return f"{value:.2f}" if value is not None else "n/a"
-
-
-def _p_label(report: validation.ValidationReport) -> str:
-    """`p=0.025`, or a bound when no draw reached the observed share."""
-    if report.p_value is None:
-        return "p=n/a"
-    floor = 1 / (report.random.draws + 1)
-    if report.p_value <= floor:
-        return f"p<{floor:.3f} (no draw reached it)"
-    return f"p={report.p_value:.3f}"
 
 
 @app.command()
@@ -517,11 +416,9 @@ def validate(
     results = []
     for repo in repos:
         try:
-            try:
-                repo_root = resolve_repo_root(repo)
-            except NotAGitRepoError:
-                repo_root = repo
-            results.append(validation.validate_repo(repo_root, days=days, split=split))
+            results.append(
+                validation.validate_repo(_resolve_repo_or_raw(repo), days=days, split=split)
+            )
         except BlackBoxUnlockError as e:
             _print_error(f"{repo}: {e}")
     usable = [r for r in results if not r.insufficient_data]
@@ -529,7 +426,7 @@ def validate(
         print(json.dumps([r.model_dump(mode="json") for r in results], indent=2))
     else:
         for r in results:
-            console.print(_render_validation_report(r), soft_wrap=True)
+            console.print(validation.render_validation_report(r), soft_wrap=True)
         rhos = [
             r.methods["hotspot"].spearman
             for r in usable
@@ -563,10 +460,7 @@ def xray(
     reports function pairs that change together. JSON to stdout.
     """
     try:
-        try:
-            repo_root = resolve_repo_root(repo)
-        except NotAGitRepoError:
-            repo_root = repo
+        repo_root = _resolve_repo_or_raw(repo)
         rel_path = relative_to_repo(repo_root, file)
         result = xray_mod.xray_file(
             repo_root, rel_path, days=days, rev_cap=cap, min_coupling=min_coupling

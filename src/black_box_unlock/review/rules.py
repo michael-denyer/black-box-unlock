@@ -10,7 +10,6 @@ from ..path_roles import PathRole, PathRoleRule
 from .evidence import (
     ci_failure_evidence,
     coupling_evidence,
-    empty_forensics,
     file_evidence,
     related_tests_by_source,
 )
@@ -21,6 +20,7 @@ from .models import (
     ChangeReview,
     ChangeReviewResult,
     CheckCoupledPathsAction,
+    CIFailureEvidence,
     CouplingEvidence,
     FocusFileEvidence,
     FocusReviewAction,
@@ -43,7 +43,9 @@ class ReviewFacts:
     couplings: list[CouplingEvidence]
     analysis: AnalysisResult
     parameters: ReviewParameters
+    changed_sources: tuple[str, ...]
     related_tests: dict[str, frozenset[str]]
+    ci_failures: list[CIFailureEvidence]
 
 
 def check_coupled_paths(facts: ReviewFacts) -> ReviewAction | None:
@@ -61,12 +63,7 @@ def check_coupled_paths(facts: ReviewFacts) -> ReviewAction | None:
 
 
 def add_or_update_tests(facts: ReviewFacts) -> ReviewAction | None:
-    source_paths = sorted(
-        file.change.path
-        for file in facts.files
-        if file.evidence.role.role in {PathRole.source, PathRole.migration}
-        and file.change.kind is not ChangeKind.deleted
-    )
+    source_paths = list(facts.changed_sources)
     if not source_paths:
         return None
     test_paths = sorted(
@@ -110,18 +107,14 @@ def add_or_update_tests(facts: ReviewFacts) -> ReviewAction | None:
 
 
 def inspect_ci_failures(facts: ReviewFacts) -> ReviewAction | None:
-    if not facts.parameters.include_ci:
-        return None
-    selected_paths = {change.path for change in facts.change_set.paths}
-    failures = ci_failure_evidence(facts.analysis, selected_paths)
-    if not failures:
+    if not facts.parameters.include_ci or not facts.ci_failures:
         return None
     return InspectCIFailuresAction(
         message=(
             "Inspect failed workflow runs containing changed paths. "
             "The paths are implicated by the failed commit, not proven causal."
         ),
-        evidence=failures[:3],
+        evidence=facts.ci_failures[:3],
     )
 
 
@@ -193,7 +186,7 @@ def project_change_review(
             change=change,
             evidence=file_evidence(
                 change.path,
-                by_path.get(change.path) or empty_forensics(change.path, path_role_rules),
+                by_path.get(change.path),
                 path_role_rules,
             ),
         )
@@ -208,29 +201,37 @@ def project_change_review(
             | {change.path for change in change_set.paths if change.kind is not ChangeKind.deleted}
         )
     )
-    changed_sources = sorted(
-        file.change.path
-        for file in files
-        if file.evidence.role.role in {PathRole.source, PathRole.migration}
-        and file.change.kind is not ChangeKind.deleted
+    changed_sources = tuple(
+        sorted(
+            file.change.path
+            for file in files
+            if file.evidence.role.role in {PathRole.source, PathRole.migration}
+            and file.change.kind is not ChangeKind.deleted
+        )
     )
+    selected_paths = {change.path for change in change_set.paths}
     facts = ReviewFacts(
         change_set=change_set,
         files=files,
         couplings=couplings,
         analysis=analysis,
         parameters=parameters,
+        changed_sources=changed_sources,
         related_tests=related_tests_by_source(
-            changed_sources,
+            list(changed_sources),
             change_set,
             couplings,
             known_paths,
             path_role_rules,
         ),
+        ci_failures=(
+            ci_failure_evidence(analysis, selected_paths) if parameters.include_ci else []
+        ),
     )
     actions = [action for rule in RULES if (action := rule(facts)) is not None]
     kept_actions = actions[: parameters.max_actions]
-    review = ChangeReview(
+    omitted_actions = actions[parameters.max_actions :]
+    return ChangeReview(
         repo=analysis.repo,
         generated_at=analysis.generated_at,
         provenance=change_set.provenance,
@@ -238,9 +239,8 @@ def project_change_review(
         files=facts.files,
         couplings=facts.couplings[:MAX_REVIEW_COUPLINGS],
         actions=kept_actions,
-        omitted_actions=len(actions) - len(kept_actions),
+        omitted_actions=len(omitted_actions),
+        omitted_action_kinds=[action.kind for action in omitted_actions],
         warnings=warnings or [],
         ci_status=analysis.ci_status,
     )
-    review._evaluated_action_kinds = tuple(action.kind for action in actions)
-    return review

@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -21,7 +22,7 @@ from .config import resolve_coupling_policy
 from .core.models import CouplingInfo, CouplingPolicy, coupling_info_sort_key
 from .git.coupling import analyze_temporal_coupling, couplings_by_file
 from .git.history import load_history_window
-from .git.run import head_oid, is_shallow, repo_toplevel, run_git
+from .git.run import head_oid, repo_toplevel, run_git
 
 CACHE_FILENAME = "cache.json"
 HOOK_LOG_FILENAME = "hook.log"
@@ -52,6 +53,14 @@ class CouplingSnapshot(BaseModel):
     dropped_deleted_partners: int = Field(default=0, ge=0)
 
 
+def _repo_state(repo_path: Path) -> tuple[Path, bool]:
+    """Return ``(state_dir, is_shallow)`` in one ``git rev-parse`` invocation."""
+    lines = run_git(repo_path, ["rev-parse", "--git-dir", "--is-shallow-repository"]).splitlines()
+    git_dir = Path(lines[0].strip())
+    shallow = len(lines) > 1 and lines[1].strip() == "true"
+    return repo_path / git_dir / "bbu", shallow
+
+
 def state_dir(repo_path: Path) -> Path:
     """Return bbu's state directory inside this worktree's git dir.
 
@@ -59,8 +68,8 @@ def state_dir(repo_path: Path) -> Path:
     symlink cannot redirect writes made here. Each linked worktree has its own
     git dir, so worktrees on different HEADs do not evict each other's cache.
     """
-    git_dir = Path(run_git(repo_path, ["rev-parse", "--git-dir"]).strip())
-    return repo_path / git_dir / "bbu"
+    directory, _ = _repo_state(repo_path)
+    return directory
 
 
 def hook_log_path(path: Path) -> Path:
@@ -176,10 +185,11 @@ def _load_or_build_cache(
     policy: CouplingPolicy,
     *,
     timeout: float | None = None,
+    head_oid_known: tuple[bool, str | None] = (False, None),
 ) -> CouplingSnapshot:
-    cache = state_dir(repo_path) / CACHE_FILENAME
-    oid = head_oid(repo_path)
-    shallow = is_shallow(repo_path)
+    directory, shallow = _repo_state(repo_path)
+    cache = directory / CACHE_FILENAME
+    oid = head_oid_known[1] if head_oid_known[0] else head_oid(repo_path)
     snapshot = _read_fresh_snapshot(cache, oid, policy, shallow=shallow)
     if snapshot is not None:
         return snapshot
@@ -191,46 +201,87 @@ def _load_or_build_cache(
     return snapshot
 
 
-def _porcelain_status(repo_path: Path) -> tuple[frozenset[str], dict[str, str]]:
-    """Return (modified/untracked/renamed-source paths, staged new_path -> old_path renames)."""
+@dataclass(frozen=True)
+class WorkingTreeStatus:
+    """Snapshot of HEAD oid, modified/untracked/renamed paths, and staged rename sources."""
+
+    head_oid: str | None
+    has_head_oid: bool
+    modified_paths: frozenset[str]
+    rename_sources: dict[str, str]
+
+
+def working_tree_status(repo_path: Path) -> WorkingTreeStatus:
+    """Read HEAD oid, modified/untracked paths, and staged renames in one git status call."""
     try:
-        output = run_git(repo_path, ["status", "--porcelain", "-z", "-uall"])
+        output = run_git(
+            repo_path,
+            ["status", "--porcelain=v2", "--branch", "-z", "-uall"],
+        )
     except (subprocess.CalledProcessError, OSError):
-        return frozenset(), {}
+        return WorkingTreeStatus(
+            head_oid=None,
+            has_head_oid=False,
+            modified_paths=frozenset(),
+            rename_sources={},
+        )
     fields = output.split("\0")
+    oid: str | None = None
+    has_oid = False
     paths: set[str] = set()
     renames: dict[str, str] = {}
     index = 0
     while index < len(fields):
         entry = fields[index]
         index += 1
-        if len(entry) < 4:
+        if not entry:
             continue
-        status = entry[:2]
-        path = entry[3:]
-        if path:
-            paths.add(path)
-        if ("R" in status or "C" in status) and index < len(fields):
-            # In porcelain v1 -z, rename/copy emits new_path then NUL then old_path.
-            old_path = fields[index]
-            index += 1
-            if old_path:
-                paths.add(old_path)
-                if "R" in status and path:
-                    renames[path] = old_path
-    return frozenset(paths), renames
+        if entry.startswith("# branch.oid "):
+            raw_oid = entry[len("# branch.oid ") :].strip()
+            has_oid = True
+            oid = None if raw_oid == "(initial)" else raw_oid
+            continue
+        if entry.startswith("# "):
+            continue
+        if entry.startswith("? ") or entry.startswith("! "):
+            paths.add(entry[2:])
+        elif entry.startswith("1 "):
+            parts = entry.split(" ", 8)
+            if len(parts) == 9 and parts[8]:
+                paths.add(parts[8])
+        elif entry.startswith("2 "):
+            parts = entry.split(" ", 9)
+            xy = parts[1] if len(parts) > 1 else ""
+            new_path = parts[9] if len(parts) == 10 else ""
+            if new_path:
+                paths.add(new_path)
+            if index < len(fields):
+                old_path = fields[index]
+                index += 1
+                if old_path:
+                    paths.add(old_path)
+                    if "R" in xy and new_path:
+                        renames[new_path] = old_path
+        elif entry.startswith("u "):
+            parts = entry.split(" ", 10)
+            if len(parts) == 11 and parts[10]:
+                paths.add(parts[10])
+    return WorkingTreeStatus(
+        head_oid=oid,
+        has_head_oid=has_oid,
+        modified_paths=frozenset(paths),
+        rename_sources=renames,
+    )
 
 
 def modified_paths(repo_path: Path) -> frozenset[str]:
     """Return repo-relative paths already modified, staged, renamed, or untracked."""
-    paths, _ = _porcelain_status(repo_path)
-    return paths
+    return working_tree_status(repo_path).modified_paths
 
 
 def staged_rename_sources(repo_path: Path) -> dict[str, str]:
     """Map each staged rename's new path back to its HEAD path."""
-    _, renames = _porcelain_status(repo_path)
-    return renames
+    return working_tree_status(repo_path).rename_sources
 
 
 def coupling_warnings(  # [1c] Coupling guard for the edit hook
@@ -242,6 +293,7 @@ def coupling_warnings(  # [1c] Coupling guard for the edit hook
     exclude_paths: Collection[str] | None = None,
     display_path: str | None = None,
     timeout: float | None = None,
+    head_oid_known: tuple[bool, str | None] = (False, None),
 ) -> list[str]:
     """Return warnings for files strongly coupled to file_path.
 
@@ -262,6 +314,7 @@ def coupling_warnings(  # [1c] Coupling guard for the edit hook
         exclude_paths: Repo-relative paths to suppress from warnings.
         display_path: Optional label for the edited path in rendered warnings.
         timeout: Optional timeout in seconds for cold-cache git history reads.
+        head_oid_known: Optional ``(True, oid)`` from a prior status call to skip ``rev-parse HEAD``.
     """
     if top < 1:
         raise ValueError("top must be at least 1")
@@ -269,7 +322,9 @@ def coupling_warnings(  # [1c] Coupling guard for the edit hook
     excluded = set(exclude_paths) if exclude_paths else set()
     label = display_path or file_path
 
-    snapshot = _load_or_build_cache(repo_path, policy, timeout=timeout)
+    snapshot = _load_or_build_cache(
+        repo_path, policy, timeout=timeout, head_oid_known=head_oid_known
+    )
     above = sorted(
         (
             item

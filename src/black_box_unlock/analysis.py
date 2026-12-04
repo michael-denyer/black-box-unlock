@@ -1,6 +1,5 @@
 """Repository analysis combining git forensics."""
 
-import json
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -160,34 +159,33 @@ def _complexity_by_path(
     rev: str | None,
     ensure_paths: frozenset[str],
     complexity_source: ComplexitySource,
+    regular_paths: frozenset[str] | None = None,
 ) -> dict[str, float]:
     """Score each path's complexity from git objects (default/index) or working tree."""
     if not (repo_path / ".git").exists():
         return {path: indentation_complexity(repo_path / path) for path in all_paths}
 
-    if complexity_source == "index":
-        blobs = read_git_blobs(repo_path, "", sorted(all_paths))
-        return {
-            path: indentation_complexity_text(Path(path), blobs[path]) if path in blobs else 0.0
-            for path in all_paths
-        }
-
-    if complexity_source == "working_tree":
-        tree_paths = sorted(all_paths - ensure_paths)
-        blobs = read_git_blobs(repo_path, rev or "HEAD", tree_paths) if tree_paths else {}
-        scores: dict[str, float] = {}
-        for path in all_paths:
-            if path in ensure_paths:
-                scores[path] = indentation_complexity(repo_path / path)
-            elif path in blobs:
-                scores[path] = indentation_complexity_text(Path(path), blobs[path])
-            else:
-                scores[path] = 0.0
-        return scores
-
-    blobs = read_git_blobs(repo_path, rev or "HEAD", sorted(all_paths))
+    disk_paths = ensure_paths if complexity_source == "working_tree" else frozenset()
+    blob_rev = "" if complexity_source == "index" else (rev or "HEAD")
+    blob_paths = sorted(all_paths - disk_paths)
+    blobs = (
+        read_git_blobs(
+            repo_path,
+            blob_rev,
+            blob_paths,
+            regular_paths=None if complexity_source == "index" else regular_paths,
+        )
+        if blob_paths
+        else {}
+    )
     return {
-        path: indentation_complexity_text(Path(path), blobs[path]) if path in blobs else 0.0
+        path: (
+            indentation_complexity(repo_path / path)
+            if path in disk_paths
+            else indentation_complexity_text(Path(path), blobs[path])
+            if path in blobs
+            else 0.0
+        )
         for path in all_paths
     }
 
@@ -278,6 +276,7 @@ def run_analysis(  # [2a] Main analysis pipeline
         rev=rev,
         ensure_paths=ensure_paths,
         complexity_source=complexity_source,
+        regular_paths=window.regular_paths,
     )
 
     # Build FileForensics for each file
@@ -364,4 +363,4 @@ def export_to_json(result: AnalysisResult) -> str:  # [2b] Serialize result to J
     Returns:
         JSON string representation.
     """
-    return json.dumps(result.model_dump(mode="json"), indent=2)
+    return result.model_dump_json(indent=2)

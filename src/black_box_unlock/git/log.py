@@ -247,25 +247,27 @@ def _resolve_dag_names(
 
 
 def _materialize_commit(raw: _RawCommit, current_names: dict[str, str]) -> Commit:
-    commit = Commit(
+    files_by_path: dict[str, CommitFile] = {}
+    for item in raw.files:
+        final_path = current_names.get(item.path, item.path)
+        names = dict.fromkeys(name for name in (item.previous_path, item.path) if name)
+        commit_file = CommitFile(
+            path=final_path,
+            added_lines=item.added_lines,
+            deleted_lines=item.deleted_lines,
+            former_paths=[name for name in names if name != final_path],
+        )
+        existing = files_by_path.get(final_path)
+        files_by_path[final_path] = (
+            merge_commit_files(existing, commit_file) if existing is not None else commit_file
+        )
+    return Commit(
         sha=raw.sha,
         timestamp=raw.timestamp,
         author_email=raw.author_email,
         message=raw.message,
+        files=list(files_by_path.values()),
     )
-    for item in raw.files:
-        final_path = current_names.get(item.path, item.path)
-        names = dict.fromkeys(name for name in (item.previous_path, item.path) if name)
-        _add_file(
-            commit,
-            CommitFile(
-                path=final_path,
-                added_lines=item.added_lines,
-                deleted_lines=item.deleted_lines,
-                former_paths=[name for name in names if name != final_path],
-            ),
-        )
-    return commit
 
 
 def _parse_log_output(output: str, aliases: dict[str, str] | None = None) -> list[Commit]:
@@ -287,8 +289,11 @@ def _parse_log_output(output: str, aliases: dict[str, str] | None = None) -> lis
     if not raw_commits:
         return []
 
-    has_dag = all(commit.sha for commit in raw_commits) and any(
-        len(commit.parents) > 1 for commit in raw_commits
+    has_renames = bool(aliases) or any(commit.renames for commit in raw_commits)
+    has_dag = (
+        has_renames
+        and all(commit.sha for commit in raw_commits)
+        and any(len(commit.parents) > 1 for commit in raw_commits)
     )
     if has_dag:
         names_per_commit = _resolve_dag_names(raw_commits, aliases)
@@ -301,17 +306,9 @@ def _parse_log_output(output: str, aliases: dict[str, str] | None = None) -> lis
     current_names: dict[str, str] = dict(aliases or {})
     for raw in raw_commits:
         commits.append(_materialize_commit(raw, current_names))
-        current_names = _after_renames(current_names, raw.renames)
+        if raw.renames:
+            current_names = _after_renames(current_names, raw.renames)
     return commits
-
-
-def _add_file(commit: Commit, file: CommitFile) -> None:
-    """Append file to commit, merging it into an entry that already has the same path."""
-    for index, existing in enumerate(commit.files):
-        if existing.path == file.path:
-            commit.files[index] = merge_commit_files(existing, file)
-            return
-    commit.files.append(file)
 
 
 def merge_commit_files(first: CommitFile, second: CommitFile) -> CommitFile:

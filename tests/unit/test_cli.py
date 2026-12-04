@@ -557,6 +557,7 @@ class TestCouplingGuardHookCommand:
             exclude_paths=frozenset({"src/a.py"}),
             display_path="src/a.py",
             timeout=10.0,
+            head_oid_known=(True, None),
         )
 
     def test_subdirectory_resolves_the_repository_root(self, tmp_path):

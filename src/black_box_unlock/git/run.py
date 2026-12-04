@@ -148,6 +148,28 @@ def is_shallow(repo_path: Path) -> bool:
     return run_git(repo_path, ["rev-parse", "--is-shallow-repository"]).strip() == "true"
 
 
+def tree_paths(repo_path: Path, rev: str = "HEAD") -> tuple[frozenset[str], frozenset[str]]:
+    """Return ``(all_paths, regular_paths)`` at ``rev`` using one ``git ls-tree -z`` call.
+
+    ``regular_paths`` excludes symlinks (mode 120000) and submodules (mode 160000).
+    """
+    output = run_git(
+        repo_path,
+        ["ls-tree", "-r", "--full-tree", "-z", rev],
+        tolerate_unborn=True,
+    )
+    all_paths: set[str] = set()
+    regular_paths: set[str] = set()
+    for entry in output.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        all_paths.add(path)
+        if not meta.startswith(("120000 ", "160000 ")):
+            regular_paths.add(path)
+    return frozenset(all_paths), frozenset(regular_paths)
+
+
 def head_paths(repo_path: Path, rev: str = "HEAD") -> frozenset[str]:
     """Return every repo-relative file path in the tree at rev (HEAD by default).
 
@@ -173,18 +195,51 @@ def _non_symlink_paths(repo_path: Path, rev: str | None, paths: list[str]) -> li
             if entry and not entry.startswith(("120000 ", "160000 "))
         }
     else:
-        target = rev or "HEAD"
-        output = run_git(
-            repo_path,
-            ["ls-tree", "-r", "--full-tree", "-z", target],
-            tolerate_unborn=True,
-        )
-        regular = {
-            entry.split("\t", 1)[1]
-            for entry in output.split("\0")
-            if entry and not entry.startswith(("120000 ", "160000 "))
-        }
+        _, regular = tree_paths(repo_path, rev or "HEAD")
     return [path for path in paths if path in regular]
+
+
+def batch_cat_file(
+    repo_path: Path,
+    specs: list[str],
+    *,
+    strict: bool = False,
+) -> dict[str, tuple[str, str]]:
+    """Batch-read git blob objects by object spec (e.g. ``<rev>:<path>``).
+
+    Returns ``{spec: (blob_oid, decoded_content)}`` for every spec that resolves
+    to a blob. Missing objects, trees, commits, and tags are omitted.
+    """
+    unique_specs = list(dict.fromkeys(specs))
+    if not unique_specs:
+        return {}
+    try:
+        output = run_git_bytes(
+            repo_path,
+            ["cat-file", "--batch"],
+            stdin="".join(f"{spec}\n" for spec in unique_specs).encode(),
+        )
+    except subprocess.CalledProcessError as e:
+        detail = (
+            e.stderr.decode(errors="ignore") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        )
+        if strict:
+            raise BlackBoxUnlockError(f"git cat-file failed: {detail}") from e
+        return {}
+    contents: dict[str, tuple[str, str]] = {}
+    pos = 0
+    for spec in unique_specs:
+        newline = output.index(b"\n", pos)
+        header = output[pos:newline].decode(errors="ignore")
+        pos = newline + 1
+        if header.endswith(" missing"):
+            continue
+        oid, kind, size = header.split(" ", 2)
+        byte_len = int(size)
+        if kind == "blob":
+            contents[spec] = (oid, output[pos : pos + byte_len].decode(errors="ignore"))
+        pos += byte_len + 1
+    return contents
 
 
 def read_git_blobs(
@@ -193,6 +248,7 @@ def read_git_blobs(
     paths: list[str],
     *,
     strict: bool = False,
+    regular_paths: frozenset[str] | None = None,
 ) -> dict[str, str]:
     """Batch-read regular-file blobs at ``rev`` (or ``""`` for the git index).
 
@@ -201,40 +257,25 @@ def read_git_blobs(
     """
     if not paths:
         return {}
-    try:
-        regular_paths = _non_symlink_paths(repo_path, rev, paths)
-    except subprocess.CalledProcessError as e:
-        if strict:
-            detail = (
-                e.stderr.decode(errors="ignore")
-                if isinstance(e.stderr, bytes)
-                else (e.stderr or "")
-            )
-            raise BlackBoxUnlockError(f"git cat-file failed: {detail}") from e
+    if regular_paths is not None:
+        selected = [path for path in paths if path in regular_paths]
+    else:
+        try:
+            selected = _non_symlink_paths(repo_path, rev, paths)
+        except subprocess.CalledProcessError as e:
+            if strict:
+                detail = (
+                    e.stderr.decode(errors="ignore")
+                    if isinstance(e.stderr, bytes)
+                    else (e.stderr or "")
+                )
+                raise BlackBoxUnlockError(f"git cat-file failed: {detail}") from e
+            return {}
+    if not selected:
         return {}
-    if not regular_paths:
-        return {}
-    try:
-        output = run_git_bytes(
-            repo_path,
-            ["cat-file", "--batch"],
-            stdin="".join(f"{rev}:{path}\n" for path in regular_paths).encode(),
-        )
-    except subprocess.CalledProcessError as e:
-        raise BlackBoxUnlockError(f"git cat-file failed: {e.stderr.decode(errors='ignore')}") from e
-    contents: dict[str, str] = {}
-    pos = 0
-    for path in regular_paths:
-        newline = output.index(b"\n", pos)
-        header = output[pos:newline].decode(errors="ignore")
-        pos = newline + 1
-        if header.endswith(" missing"):
-            continue
-        kind, size = header.split(" ")[1:]
-        if kind == "blob":
-            contents[path] = output[pos : pos + int(size)].decode(errors="ignore")
-        pos += int(size) + 1
-    return contents
+    spec_to_path = {f"{rev}:{path}": path for path in selected}
+    blobs = batch_cat_file(repo_path, list(spec_to_path), strict=strict)
+    return {spec_to_path[spec]: content for spec, (_, content) in blobs.items()}
 
 
 def relative_to_repo(repo_path: Path, file_path: str) -> str:

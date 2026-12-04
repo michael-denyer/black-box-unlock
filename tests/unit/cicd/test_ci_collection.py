@@ -96,6 +96,43 @@ class TestCollectCISignals:
         assert result.status.state is SignalState.unavailable
         assert "HTTP 403 API rate limit exceeded" in result.status.errors[0]
 
+    @patch("black_box_unlock.cicd.github_actions.get_files_changed")
+    @patch("black_box_unlock.cicd.github_actions.fetch_workflow_runs")
+    def test_failed_runs_sharing_commit_sha_deduplicate_git_show(
+        self, mock_runs, mock_files, tmp_path
+    ):
+        from black_box_unlock.cicd.models import WorkflowRun
+
+        when = datetime(2026, 6, 12, tzinfo=timezone.utc)
+        mock_runs.return_value = (
+            [
+                WorkflowRun(
+                    run_id=1,
+                    workflow_name="CI",
+                    run_url="https://example.com/1",
+                    commit_sha="same-sha",
+                    conclusion="failure",
+                    created_at=when,
+                ),
+                WorkflowRun(
+                    run_id=2,
+                    workflow_name="Lint",
+                    run_url="https://example.com/2",
+                    commit_sha="same-sha",
+                    conclusion="failure",
+                    created_at=when,
+                ),
+            ],
+            False,
+        )
+        mock_files.return_value = ["src/a.py"]
+
+        result = collect_ci_signals(tmp_path)
+
+        mock_files.assert_called_once_with("same-sha", repo_path=tmp_path)
+        assert result.file_failures == {"src/a.py": 2}
+        assert len(result.failed_runs) == 2
+
     @patch("black_box_unlock.cicd.github_actions.fetch_workflow_runs")
     def test_days_bounds_the_run_window(self, mock_runs, tmp_path):
         mock_runs.return_value = ([], False)

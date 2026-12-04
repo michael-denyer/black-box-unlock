@@ -294,14 +294,15 @@ def coupling_guard_hook(
         )
         repo_root = _hook_repo_root(candidate_path, repo, payload_cwd)
         rel_path = relative_to_repo(repo_root, candidate_path)
-        excluded = guard.modified_paths(repo_root)
-        lookup_path = guard.staged_rename_sources(repo_root).get(rel_path, rel_path)
+        status = guard.working_tree_status(repo_root)
+        lookup_path = status.rename_sources.get(rel_path, rel_path)
         warnings = guard.coupling_warnings(
             lookup_path,
             repo_root,
-            exclude_paths=excluded,
+            exclude_paths=status.modified_paths,
             display_path=rel_path,
             timeout=guard.HOOK_GIT_TIMEOUT_SECONDS,
+            head_oid_known=(status.has_head_oid, status.head_oid),
         )
     except (RepositoryPathError, NotAGitRepoError):
         return

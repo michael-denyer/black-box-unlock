@@ -7,11 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- New `get_repo_overview` MCP tool returning top hotspots, top couplings,
+  diffuse ownership, summary counts, and optional CI/flaky signals in one
+  compact response (~5 KB instead of parsing full CLI JSON).
+- Multi-language function X-Ray span and complexity attribution (zero external
+  dependencies) for JavaScript/TypeScript (`.js`, `.jsx`, `.mjs`, `.cjs`,
+  `.ts`, `.tsx`, `.mts`, `.cts`), Go, Rust, Ruby, Java, Kotlin, C#, Swift, PHP,
+  and Dart, including exact `start_line`/`end_line`, complexity, and
+  `hotspot_score`.
+- `OwnershipRisk.unowned` for files with zero human authors (bot-only commits),
+  instead of reporting them as `owned`.
+- Directional `rate_lower_bound` on `CouplingEvidence` in `review_change`.
+
 ### Changed
 
+- `get_hotspots` replaces unbounded per-file `coupled_with` arrays with
+  `coupled_count` (~85% smaller agent context payload); full partner lists
+  remain on `get_file_forensics` and `get_coupled_files`.
+- `review_change` now ranks `check_coupled_paths` by directional
+  `rate_lower_bound` instead of symmetric `ratio_lower_bound`, matching
+  `get_coupled_files` and `coupling-guard`.
+- `indentation_complexity_lines` auto-detects 2-space vs. 4-space indentation
+  when using the default `tab_size`, so 2-space languages (TypeScript, JS,
+  Ruby, YAML) score on the same logical scale as 4-space code.
+- Auto `xray_top` in `run_analysis` prioritizes `source` and `migration` files
+  over tests and marks un-X-Rayed files with `xray_skipped="not requested"`.
+- `collect_ci_signals` samples up to 50 recent single-attempt runs for workflows
+  that exhibit flaky steps so `runs` and `flaky_rate` reflect cross-run
+  frequency rather than inflating single flakes to `1.0`.
+- `run_analysis` reads regular-file blobs from Git objects (skipping symlinks),
+  and `review_change --staged` scores staged index blobs rather than the
+  working tree.
+- `path_roles` evaluates `docs-path` before `test-path`, classifies common
+  lockfiles (`pnpm-lock.yaml`, `package-lock.json`, `go.sum`) as `generated`
+  with `0.0` complexity, and recognizes `.ipynb`, `.dart`, `.ex`/`.exs`,
+  `.mjs`/`.cjs`/`.mts`/`.cts`, `.svelte`, `.bash`, `.codex-plugin/`, `.agents/`,
+  `plugin.json`, `mcp.json`, and `tsconfig.json`.
 - A change review parses `.bbu.toml` once instead of twice, so the policy and
   the path roles of one review always come from the same file state.
   `run_analysis` takes an optional `config` for this.
+
+### Fixed
+
+- `PostToolUse` `coupling-guard-hook` resolves the edited file's enclosing
+  repository (supporting multi-repo workspaces and linked worktrees such as
+  `.claude/worktrees/...`) and suppresses warnings for coupled partners already
+  modified in the working tree or index.
+- Subdirectory invocations now resolve the enclosing repository root across
+  CLI commands, `bbu doctor`, and MCP tools; `bbu xray` and
+  `bbu coupling-guard` normalize absolute and `./`-prefixed paths via
+  `relative_to_repo`.
+- `bbu-mcp` cache invalidates on `.bbu.toml` edits, bypasses stale caching for
+  `include_ci=True`, validates positive/unit-interval parameter bounds, and
+  surfaces `ValidationError`/`ValueError` as `ToolError`.
+- Non-linear merge history after a rename preserves sibling-branch commits in
+  both `fetch_git_history` and `xray_file`.
+- Git invocations pass `-c color.ui=false -c diff.noprefix=false
+  -c diff.mnemonicPrefix=false` so user git configs cannot break X-Ray or rename
+  tracking.
+- X-Ray cuts history cleanly at zero-byte `new file mode` file creations,
+  disambiguates Python `@property`/`@setter`/`@deleter` spans, and preserves
+  Ruby `def self.*` method names.
+- Defect classification excludes Conventional Commits breaking-change prefixes
+  (`feat!:`, `refactor(scope)!:`) and anchors `revert` matching to commit
+  subject prefixes.
 
 ## [2.1.0] - 2026-10-11
 

@@ -12,8 +12,9 @@ Identify the files most likely to harbor defects:
 3. Present a table: path, commits, complexity, hotspot_score, bugfix_commits.
 4. For the top 3, read the file and name the specific complexity driver
    (deep nesting, long functions, mixed responsibilities). `xray_file` gives
-   per-function revisions, with complexity for Python and revisions only for
-   other languages git has a diff driver for.
+   per-function revisions, line spans, and complexity for Python, JS/TS, Go,
+   Rust, Ruby, Java, Kotlin, C#, Swift, PHP, and Dart, and revision counts for
+   other languages with a git diff driver.
 5. Suggest the single highest-leverage refactoring for each.
 
 The score is Tornhill's hotspot formula: change frequency x complexity.

@@ -19,7 +19,14 @@ from loguru import logger
 from ..complexity import indentation_complexity_lines
 from ..core.exceptions import GitToolNotFoundError, NotAGitRepoError
 from ..core.models import FileXRay, FunctionChurn, FunctionCoupling
-from ..spans import FunctionSpan, indentation_spans, python_spans, span_at
+from ..spans import (
+    SPAN_LANGUAGES,
+    FunctionSpan,
+    indentation_spans,
+    python_spans,
+    span_at,
+    spans_for_language,
+)
 from .run import run_git
 
 # Pairs sharing fewer commits than this are noise within a recency window.
@@ -364,13 +371,17 @@ def _show(repo_path: Path, sha: str, file_path: str) -> str | None:
         return None
 
 
-def _spans_for(source: str, where: str = "current snapshot") -> list[FunctionSpan] | None:
+def _spans_for(
+    source: str, where: str = "current snapshot", language: str = "python"
+) -> list[FunctionSpan] | None:
     """Spans for one snapshot; None when the source is too deeply nested to parse.
 
-    Pathological (usually generated) source makes ast recurse past the
+    Pathological (usually generated) Python source makes ast recurse past the
     interpreter limit. That snapshot is treated as unparseable so the rest of
     the history is still analyzed.
     """
+    if language != "python":
+        return spans_for_language(language, source)
     try:
         return python_spans(source)
     except SyntaxError:
@@ -380,12 +391,14 @@ def _spans_for(source: str, where: str = "current snapshot") -> list[FunctionSpa
         return None
 
 
-def _spans_at(repo_path: Path, rev: str, file_path: str) -> list[FunctionSpan] | None:
+def _spans_at(
+    repo_path: Path, rev: str, file_path: str, language: str = "python"
+) -> list[FunctionSpan] | None:
     """Function spans of the file at a revision; None if absent or unparseable there."""
     content = _show(repo_path, rev, file_path)
     if content is None:
         return None
-    return _spans_for(content, f"{rev}:{file_path}")
+    return _spans_for(content, f"{rev}:{file_path}", language=language)
 
 
 def _function_coupling(
@@ -453,24 +466,31 @@ def xray_file(
     commits = _recover_merged_rename_commits(repo_path, file_path, days, raw_follow)
     cap_hit = len(commits) > rev_cap
     commits = commits[:rev_cap]  # git log emits newest first
-    is_python = file_path.endswith(".py")
+    span_language = SPAN_LANGUAGES.get(Path(file_path).suffix.lower())
 
     tallies: dict[str, list[int]] = defaultdict(lambda: [0, 0])  # name -> [added, deleted]
     touched: dict[str, set[str]] = defaultdict(set)  # name -> commit shas
     for commit in commits:
         new_spans: list[FunctionSpan] | None = None
         old_spans: list[FunctionSpan] | None = None
-        if is_python:
-            new_spans = _spans_at(repo_path, commit.sha, commit.new_path or file_path)
+        if span_language is not None:
+            new_spans = _spans_at(
+                repo_path, commit.sha, commit.new_path or file_path, language=span_language
+            )
             if any(h.old_count for h in commit.hunks):
-                old_spans = _spans_at(repo_path, f"{commit.sha}^", commit.old_path or file_path)
+                old_spans = _spans_at(
+                    repo_path,
+                    f"{commit.sha}^",
+                    commit.old_path or file_path,
+                    language=span_language,
+                )
         for hunk in commit.hunks:
             for name, (added, deleted) in _attribute_hunk(hunk, new_spans, old_spans).items():
                 tallies[name][0] += added
                 tallies[name][1] += deleted
                 touched[name].add(commit.sha)
 
-    functions = _build_functions(repo_path, file_path, is_python, tallies, touched)
+    functions = _build_functions(repo_path, file_path, span_language is not None, tallies, touched)
     functions.sort(key=lambda f: (-(f.hotspot_score or 0.0), -f.revisions, f.name))
     coupling = _function_coupling(touched, {f.name for f in functions}, min_coupling)
     return FileXRay(
@@ -486,12 +506,12 @@ def xray_file(
 def _build_functions(
     repo_path: Path,
     file_path: str,
-    is_python: bool,
+    has_spans: bool,
     tallies: dict[str, list[int]],
     touched: dict[str, set[str]],
 ) -> list[FunctionChurn]:
-    """Join churn tallies onto the current snapshot's spans (Python) or pass through."""
-    if not is_python:
+    """Join churn tallies onto the current snapshot's spans or pass through header-only names."""
+    if not has_spans:
         return [
             FunctionChurn(
                 name=name,
@@ -508,7 +528,8 @@ def _build_functions(
     if content is None:
         return []
     lines = content.splitlines()
-    spans = _spans_for(content)
+    language = SPAN_LANGUAGES.get(Path(file_path).suffix.lower(), "python")
+    spans = _spans_for(content, language=language)
     if spans is None:
         return [
             FunctionChurn(

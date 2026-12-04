@@ -2,7 +2,14 @@
 
 import pytest
 
-from black_box_unlock.spans import FunctionSpan, indentation_spans, python_spans, span_at
+from black_box_unlock.spans import (
+    FunctionSpan,
+    brace_spans,
+    indentation_spans,
+    python_spans,
+    ruby_spans,
+    span_at,
+)
 
 SRC = """\
 import os
@@ -89,3 +96,66 @@ class TestIndentationSpans:
         src = "def f():\n    print 'hi'\n"
         spans = indentation_spans(src)
         assert spans[0] == FunctionSpan("f", 1, 2)
+
+
+class TestMultiLanguageSpans:
+    def test_javascript_and_typescript_functions_arrows_and_methods(self):
+        src = (
+            "export class OrderService {\n"
+            "  async process(id: string): Promise<number> {\n"
+            '    const fake = "} not a closing brace";\n'
+            "    return id.length;\n"
+            "  }\n"
+            "}\n"
+            "export const double = (x: number) => {\n"
+            "  return x * 2;\n"
+            "};\n"
+            "const fmt = (v: number) => `${v}`;\n"
+        )
+        spans = {s.name: (s.start, s.end) for s in brace_spans(src, "javascript")}
+        assert spans == {
+            "OrderService.process": (2, 5),
+            "double": (7, 9),
+            "fmt": (10, 10),
+        }
+
+    def test_go_functions_and_receiver_methods(self):
+        src = (
+            "package main\n"
+            "func (s *Server) Handle(x int) int {\n"
+            "\treturn x + 1\n"
+            "}\n"
+            "func helper(y int) int {\n"
+            "\treturn y\n"
+            "}\n"
+        )
+        spans = {s.name: (s.start, s.end) for s in brace_spans(src, "golang")}
+        assert spans == {"Server.Handle": (2, 4), "helper": (5, 7)}
+
+    def test_rust_impl_methods_with_lifetimes(self):
+        src = (
+            "pub struct Engine;\n"
+            "impl Engine {\n"
+            "    pub fn run<'a>(&self, s: &'a str) -> usize {\n"
+            "        s.len()\n"
+            "    }\n"
+            "}\n"
+        )
+        spans = {s.name: (s.start, s.end) for s in brace_spans(src, "rust")}
+        assert spans == {"Engine.run": (3, 5)}
+
+    def test_ruby_class_and_singleton_methods(self):
+        src = (
+            "class Svc\n"
+            "  def self.create(x)\n"
+            "    if x > 0\n"
+            "      x + 1\n"
+            "    end\n"
+            "  end\n"
+            "  def valid?\n"
+            "    true\n"
+            "  end\n"
+            "end\n"
+        )
+        spans = {s.name: (s.start, s.end) for s in ruby_spans(src)}
+        assert spans == {"Svc.self.create": (2, 6), "Svc.valid?": (7, 9)}

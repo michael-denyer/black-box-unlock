@@ -261,4 +261,44 @@ class TestXrayHardeningAndLanguages:
 
         assert result.skipped is None
         assert result.revisions_analyzed == 2
-        assert any("processOrder" in f.name for f in result.functions)
+        fn = next(f for f in result.functions if f.name == "processOrder")
+        assert (fn.start_line, fn.end_line, fn.revisions) == (1, 3, 2)
+        assert fn.complexity == 1.0
+        assert fn.hotspot_score == 2.0
+
+    def test_go_and_rust_receive_spans_and_complexity(self, tmp_path):
+        _run(["git", "init", "-b", "main"], tmp_path)
+        _run(["git", "config", "user.email", "t@example.com"], tmp_path)
+        _run(["git", "config", "user.name", "Tester"], tmp_path)
+        (tmp_path / "srv.go").write_text(
+            "package main\nfunc (s *Server) Handle(x int) int {\n\tif x > 0 {\n\t\treturn x\n\t}\n\treturn 0\n}\n"
+        )
+        (tmp_path / "lib.rs").write_text(
+            "pub struct Engine;\nimpl Engine {\n    pub fn run<'a>(&self, s: &'a str) -> usize {\n        if !s.is_empty() {\n            return s.len();\n        }\n        0\n    }\n}\n"
+        )
+        _run(["git", "add", "."], tmp_path)
+        _run(["git", "commit", "-m", "init"], tmp_path)
+        (tmp_path / "srv.go").write_text(
+            (tmp_path / "srv.go").read_text().replace("return x", "return x + 1")
+        )
+        (tmp_path / "lib.rs").write_text(
+            (tmp_path / "lib.rs").read_text().replace("s.len()", "s.len() + 1")
+        )
+        _run(["git", "commit", "-am", "edit"], tmp_path)
+
+        go_fn = xray_file(tmp_path, "srv.go", days=365).functions[0]
+        rs_fn = xray_file(tmp_path, "lib.rs", days=365).functions[0]
+        assert (go_fn.name, go_fn.start_line, go_fn.end_line, go_fn.revisions) == (
+            "Server.Handle",
+            2,
+            7,
+            2,
+        )
+        assert go_fn.hotspot_score is not None and go_fn.hotspot_score > 0
+        assert (rs_fn.name, rs_fn.start_line, rs_fn.end_line, rs_fn.revisions) == (
+            "Engine.run",
+            3,
+            8,
+            2,
+        )
+        assert rs_fn.hotspot_score is not None and rs_fn.hotspot_score > 0

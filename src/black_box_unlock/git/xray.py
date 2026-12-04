@@ -251,6 +251,7 @@ def _git_patch_log(
     days: int,
     *,
     extra_paths: list[str] | None = None,
+    rev: str | None = None,
 ) -> str:
     """Run one `git log -p -U0` pass with diff drivers injected.
 
@@ -272,6 +273,7 @@ def _git_patch_log(
             "-p",
             "-U0",
             f"--pretty=format:{_PRETTY_FORMAT}",
+            *([rev] if rev is not None else []),
             "--",
             file_path,
             *(extra_paths or []),
@@ -297,6 +299,8 @@ def _recover_merged_rename_commits(
     file_path: str,
     days: int,
     raw_follow: list[CommitPatch],
+    *,
+    rev: str | None = None,
 ) -> list[CommitPatch]:
     """Recover sibling-branch commits on former paths that `git log --follow` skips across merges."""
     rename_sha_by_old: dict[str, str] = {}
@@ -309,7 +313,7 @@ def _recover_merged_rename_commits(
     creation_sha = next((c.sha for c in raw_follow if c.created), None)
     follow_shas = {c.sha for c in raw_follow}
     multi_raw = _parse_patch_log_raw(
-        _git_patch_log(repo_path, file_path, days, extra_paths=sorted(rename_sha_by_old))
+        _git_patch_log(repo_path, file_path, days, extra_paths=sorted(rename_sha_by_old), rev=rev)
     )
     if creation_sha is not None:
         for i, commit in enumerate(multi_raw):
@@ -437,6 +441,8 @@ def xray_file(
     days: int = 365,
     rev_cap: int = 200,
     min_coupling: float = 0.3,
+    *,
+    rev: str | None = None,
 ) -> FileXRay:
     """Compute per-function churn for one file (Tornhill's X-Ray).
 
@@ -462,8 +468,10 @@ def xray_file(
             functions=[],
             skipped=UNSUPPORTED_LANGUAGE,
         )
-    raw_follow = _until_creation(_parse_patch_log_raw(_git_patch_log(repo_path, file_path, days)))
-    commits = _recover_merged_rename_commits(repo_path, file_path, days, raw_follow)
+    raw_follow = _until_creation(
+        _parse_patch_log_raw(_git_patch_log(repo_path, file_path, days, rev=rev))
+    )
+    commits = _recover_merged_rename_commits(repo_path, file_path, days, raw_follow, rev=rev)
     cap_hit = len(commits) > rev_cap
     commits = commits[:rev_cap]  # git log emits newest first
     span_language = SPAN_LANGUAGES.get(Path(file_path).suffix.lower())
@@ -490,7 +498,9 @@ def xray_file(
                 tallies[name][1] += deleted
                 touched[name].add(commit.sha)
 
-    functions = _build_functions(repo_path, file_path, span_language is not None, tallies, touched)
+    functions = _build_functions(
+        repo_path, file_path, span_language is not None, tallies, touched, rev=rev
+    )
     functions.sort(key=lambda f: (-(f.hotspot_score or 0.0), -f.revisions, f.name))
     coupling = _function_coupling(touched, {f.name for f in functions}, min_coupling)
     return FileXRay(
@@ -509,6 +519,8 @@ def _build_functions(
     has_spans: bool,
     tallies: dict[str, list[int]],
     touched: dict[str, set[str]],
+    *,
+    rev: str | None = None,
 ) -> list[FunctionChurn]:
     """Join churn tallies onto the current snapshot's spans or pass through header-only names."""
     if not has_spans:
@@ -524,7 +536,7 @@ def _build_functions(
             for name, (added, deleted) in tallies.items()
         ]
     # Read the committed snapshot used for history, including a symlink as its Git blob.
-    content = _show(repo_path, "HEAD", file_path)
+    content = _show(repo_path, rev or "HEAD", file_path)
     if content is None:
         return []
     lines = content.splitlines()

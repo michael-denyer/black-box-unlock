@@ -159,3 +159,8 @@ class TestMultiLanguageSpans:
         )
         spans = {s.name: (s.start, s.end) for s in ruby_spans(src)}
         assert spans == {"Svc.self.create": (2, 6), "Svc.valid?": (7, 9)}
+
+    def test_escaped_newline_in_single_quoted_string_preserves_line_numbers(self):
+        source = "const s = 'hello\\\nworld';\nfunction after() {\n  return 1;\n}\n"
+        spans = {s.name: (s.start, s.end) for s in brace_spans(source, "javascript")}
+        assert spans == {"after": (3, 5)}

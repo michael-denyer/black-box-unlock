@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from black_box_unlock.core.models import AnalysisResult, TemporalCoupling
+from black_box_unlock.path_roles import classify_path_role
 
 
 def _coupling_row(pair: TemporalCoupling, roles_by_path: dict[str, str]) -> dict[str, Any]:
@@ -13,8 +14,8 @@ def _coupling_row(pair: TemporalCoupling, roles_by_path: dict[str, str]) -> dict
         "key": f"{pair.file_a}\0{pair.file_b}",
         "file_a": pair.file_a,
         "file_b": pair.file_b,
-        "role_a": roles_by_path[pair.file_a],
-        "role_b": roles_by_path[pair.file_b],
+        "role_a": roles_by_path.get(pair.file_a) or classify_path_role(pair.file_a).role.value,
+        "role_b": roles_by_path.get(pair.file_b) or classify_path_role(pair.file_b).role.value,
         "shared_revisions": pair.co_change_count,
         "revisions_a": pair.commits_a,
         "revisions_b": pair.commits_b,
@@ -36,7 +37,7 @@ def _coupling_sort_key(row: dict[str, Any]) -> tuple[float, int, float, str, str
 
 def build_report_payload(result: AnalysisResult) -> dict[str, Any]:
     """Return the complete analysis plus one confidence-enriched pair projection."""
-    analysis = result.model_dump(mode="json")
+    analysis = result.model_dump(mode="json", exclude={"couplings"})
     analysis["files"] = sorted(
         analysis["files"],
         key=lambda file: (-file["hotspot_score"], file["path"]),

@@ -86,6 +86,17 @@ class TestCollectCISignals:
         assert result.status.errors == ["gh not found"]
 
     @patch("black_box_unlock.cicd.github_actions.fetch_workflow_runs")
+    def test_run_fetch_called_process_error_preserves_stderr(self, mock_runs, tmp_path):
+        mock_runs.side_effect = subprocess.CalledProcessError(
+            1, ["gh", "api"], stderr="HTTP 403 API rate limit exceeded\n"
+        )
+
+        result = collect_ci_signals(tmp_path)
+
+        assert result.status.state is SignalState.unavailable
+        assert "HTTP 403 API rate limit exceeded" in result.status.errors[0]
+
+    @patch("black_box_unlock.cicd.github_actions.fetch_workflow_runs")
     def test_days_bounds_the_run_window(self, mock_runs, tmp_path):
         mock_runs.return_value = ([], False)
         before = datetime.now(timezone.utc)

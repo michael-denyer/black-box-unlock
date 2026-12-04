@@ -189,10 +189,6 @@ def classify_path_role(
 
     if top_level_dir in _TOP_LEVEL_DOC_DIRS or suffix in _DOC_SUFFIXES:
         return PathRoleClassification(role=PathRole.docs, rule="docs-path")
-    if lowered_parts & _TEST_SEGMENTS or name.startswith(("test_", "test.", "spec_")):
-        return PathRoleClassification(role=PathRole.test, rule="test-path")
-    if lowered_parts & _MIGRATION_SEGMENTS:
-        return PathRoleClassification(role=PathRole.migration, rule="migration-path")
     if (
         lowered_parts & _GENERATED_SEGMENTS
         or name in _GENERATED_NAMES
@@ -200,6 +196,10 @@ def classify_path_role(
         or name.endswith((".min.js", ".min.css"))
     ):
         return PathRoleClassification(role=PathRole.generated, rule="generated-path")
+    if lowered_parts & _TEST_SEGMENTS or name.startswith(("test_", "test.", "spec_")):
+        return PathRoleClassification(role=PathRole.test, rule="test-path")
+    if lowered_parts & _MIGRATION_SEGMENTS:
+        return PathRoleClassification(role=PathRole.migration, rule="migration-path")
     if (
         top_level_dir in _TOP_LEVEL_CONFIG_DIRS
         or suffix in _CONFIG_SUFFIXES

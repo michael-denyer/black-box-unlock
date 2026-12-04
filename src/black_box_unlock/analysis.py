@@ -101,7 +101,15 @@ def _ci_signals(repo_path: Path, days: int, aliases: dict[str, str]) -> CIAnalys
 _XRAY_PRIORITY_ROLES = frozenset({"source", "migration"})
 
 
-def _xray_top_hotspots(repo_path: Path, files: list[FileForensics], top: int, days: int) -> int:
+def _xray_top_hotspots(
+    repo_path: Path,
+    files: list[FileForensics],
+    top: int,
+    days: int,
+    *,
+    rev: str | None = None,
+    live_paths: frozenset[str] | None = None,
+) -> int:
     """Attach per-function churn to the top code hotspots in place; return how many were X-Rayed.
 
     Prioritizes source and migration files so test suites do not crowd out code
@@ -122,11 +130,19 @@ def _xray_top_hotspots(repo_path: Path, files: list[FileForensics], top: int, da
 
     xrayed = 0
     for f in selected:
-        if not (repo_path / f.path).exists():
+        if rev is not None:
+            if live_paths is not None and f.path not in live_paths:
+                f.xray_skipped = f"file absent at {rev}"
+                continue
+        elif not (repo_path / f.path).exists():
             f.xray_skipped = "file absent from working tree"
             continue
         try:
-            xray = xray_file(repo_path, f.path, days=days)
+            xray = (
+                xray_file(repo_path, f.path, days=days)
+                if rev is None
+                else xray_file(repo_path, f.path, days=days, rev=rev)
+            )
             f.functions = xray.functions
             f.xray_skipped = xray.skipped
             if xray.skipped is None:
@@ -291,7 +307,9 @@ def run_analysis(  # [2a] Main analysis pipeline
     # Hotspot score descending; path breaks ties so output is reproducible
     files.sort(key=lambda f: (-f.hotspot_score, f.path))
 
-    xrayed = _xray_top_hotspots(repo_path, files, xray_top, days)
+    xrayed = _xray_top_hotspots(
+        repo_path, files, xray_top, days, rev=rev, live_paths=window.live_paths
+    )
 
     # Compute summary
     high_risk_count = sum(1 for f in files if f.is_high_risk)

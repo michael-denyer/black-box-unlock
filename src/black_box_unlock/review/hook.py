@@ -27,6 +27,25 @@ _SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n"})
 _GIT_VALUE_FLAGS = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
 )
+_COMMIT_VALUE_LONG_FLAGS = frozenset(
+    {
+        "--message",
+        "--file",
+        "--reuse-message",
+        "--reedit-message",
+        "--fixup",
+        "--squash",
+        "--template",
+        "--author",
+        "--date",
+        "--cleanup",
+        "--untracked-files",
+        "--pathspec-from-file",
+        "--trailer",
+        "--gpg-sign",
+    }
+)
+_COMMIT_VALUE_SHORT_FLAGS = frozenset({"m", "F", "C", "c", "t", "u", "S"})
 _DRY_RUN_OR_HELP_FLAGS = frozenset({"--help", "-h", "--dry-run"})
 
 
@@ -35,6 +54,7 @@ class BashReviewTrigger:
     kind: HookTrigger
     explicit_base: str | None = None
     stages_inline: bool = False
+    adds_untracked: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,13 +112,26 @@ def _extract_pr_base(args: list[str]) -> str | None:
 
 
 def _has_commit_all_flag(args: list[str]) -> bool:
-    for token in args:
+    index = 0
+    while index < len(args):
+        token = args[index]
         if token == "--":
             break
         if token == "--all":
             return True
-        if token.startswith("-") and not token.startswith("--") and "a" in token[1:]:
-            return True
+        if token in _COMMIT_VALUE_LONG_FLAGS:
+            index += 2
+            continue
+        if token.startswith("-") and not token.startswith("--") and len(token) > 1:
+            short_flags = token[1:]
+            for pos, ch in enumerate(short_flags):
+                if ch == "a":
+                    return True
+                if ch in _COMMIT_VALUE_SHORT_FLAGS:
+                    if pos == len(short_flags) - 1:
+                        index += 1
+                    break
+        index += 1
     return False
 
 
@@ -126,9 +159,11 @@ def detect_bash_trigger(command: str) -> BashReviewTrigger | None:
             if subcmd == "add":
                 saw_git_add = True
             elif subcmd == "commit":
+                commit_all = _has_commit_all_flag(rest)
                 return BashReviewTrigger(
                     kind="commit",
-                    stages_inline=saw_git_add or _has_commit_all_flag(rest),
+                    stages_inline=saw_git_add or commit_all,
+                    adds_untracked=saw_git_add,
                 )
     return None
 
@@ -167,9 +202,18 @@ def _format_action(action: ReviewAction) -> str:
             return f"Check tests for {sources} (untouched related tests: {tests})"
         return f"Confirm tests cover changed source files: {sources}"
     if isinstance(action, FocusReviewAction):
-        parts = [
-            f"{item.path} ({item.bugfix_commits} bugfix commits)" for item in action.evidence[:3]
-        ]
+        parts = []
+        for item in action.evidence[:3]:
+            reasons: list[str] = []
+            if item.bugfix_commits > 0:
+                reasons.append(f"{item.bugfix_commits} bugfix commits")
+            if item.author_count > 3 and item.main_author_share < 0.5:
+                reasons.append(
+                    f"diffuse ownership ({item.author_count} authors, "
+                    f"top {round(item.main_author_share * 100)}%)"
+                )
+            detail = ", ".join(reasons) or f"{item.commits} commits"
+            parts.append(f"{item.path} ({detail})")
         return "Focus review: " + "; ".join(parts)
     if isinstance(action, InspectCIFailuresAction):
         runs = ", ".join(f"{item.workflow_name}#{item.run_id}" for item in action.evidence[:3])
@@ -200,6 +244,19 @@ def evaluate_review_hook(
         )
         if isinstance(result, ChangeReview):
             review = result
+    elif trigger.stages_inline and head_oid(repo_root) is not None:
+        combined = run_change_review(
+            repo_root,
+            ChangeReviewRequest(
+                selector=BaseChange(
+                    base_ref="HEAD",
+                    include_untracked=trigger.adds_untracked,
+                ),
+                include_ci=False,
+            ),
+        )
+        if isinstance(combined, ChangeReview):
+            review = combined
     else:
         staged = run_change_review(
             repo_root,

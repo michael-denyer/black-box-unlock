@@ -909,3 +909,48 @@ def test_no_changes_in_shallow_clone_carries_shallow_warning(tmp_path):
 
     assert isinstance(result, NoChanges)
     assert any("shallow clone" in warning for warning in result.warnings)
+
+
+def test_non_container_test_dir_does_not_false_match_unrelated_subdir():
+    analysis = _analysis()
+    analysis.couplings = []
+    repo_paths = frozenset(
+        {
+            "pkg_a/foo_test.py",
+            "pkg_b/pkg_a/foo.py",
+            "tests/test_other.py",
+        }
+    )
+
+    result = project_change_review(
+        _change_set("pkg_b/pkg_a/foo.py", "tests/test_other.py"),
+        analysis,
+        ReviewParameters(),
+        repo_paths=repo_paths,
+    )
+
+    assert isinstance(result, ChangeReview)
+    assert all(a.kind != "add_or_update_tests" for a in result.actions)
+
+
+def test_explicit_default_profile_round_trips_without_toml_table(tmp_path):
+    with patch("black_box_unlock.review.run.collect_change_set", return_value=_change_set()):
+        result = run_change_review(
+            tmp_path,
+            ChangeReviewRequest(selector=WorkingTreeChange(), profile="default"),
+        )
+
+    assert isinstance(result, NoChanges)
+    assert result.parameters.profile == "default"
+    assert result.repo == tmp_path.resolve().name
+
+
+def test_no_changes_resolves_dot_path_to_real_repo_name(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.chdir(tmp_path)
+    with patch("black_box_unlock.review.run.collect_change_set", return_value=_change_set()):
+        result = run_change_review(Path("."), ChangeReviewRequest(selector=WorkingTreeChange()))
+
+    assert isinstance(result, NoChanges)
+    assert result.repo == tmp_path.resolve().name

@@ -210,11 +210,22 @@ def summarize_flaky_steps(steps: list[FlakyStepStats]) -> list[FlakyStepStats]:
     return sorted(flaky, key=lambda step: (step.job_name, step.step_name))
 
 
-def _error_message(context: str, error: Exception) -> str:
+def _error_detail(error: Exception) -> str:
     detail = str(error).strip() or type(error).__name__
     if isinstance(error, subprocess.CalledProcessError) and error.stderr:
-        detail = f"{detail} {' '.join(error.stderr.split())}"
-    return f"{context}: {detail}"
+        stderr = (
+            error.stderr.decode(errors="ignore")
+            if isinstance(error.stderr, bytes)
+            else error.stderr
+        )
+        cleaned = " ".join(stderr.split())
+        if cleaned:
+            detail = f"{detail} {cleaned}"
+    return detail
+
+
+def _error_message(context: str, error: Exception) -> str:
+    return f"{context}: {_error_detail(error)}"
 
 
 def collect_ci_signals(
@@ -235,7 +246,7 @@ def collect_ci_signals(
         return CIAnalysis(
             status=SignalStatus(
                 state=SignalState.unavailable,
-                errors=[str(error).strip() or type(error).__name__],
+                errors=[_error_detail(error)],
             )
         )
 

@@ -78,7 +78,7 @@ def run_change_review(
     change_set = collect_change_set(repo_root, request.selector)
     if not change_set.paths:
         return NoChanges(
-            repo=repo_root.name,
+            repo=repo_root.resolve().name,
             generated_at=datetime.now(timezone.utc),
             provenance=change_set.provenance,
             parameters=policy,

@@ -202,3 +202,22 @@ def test_report_keeps_the_path_role_the_analysis_assigned() -> None:
     assert roles["lib/widget.py"] == "generated"
     row = payload["couplings"][0]
     assert (row["file_a"], row["role_a"], row["role_b"]) == ("lib/widget.py", "generated", "source")
+    assert "couplings" not in payload["analysis"]
+
+
+def test_unindexed_coupling_endpoint_falls_back_to_classifier_without_key_error() -> None:
+    payload = build_report_payload(
+        _result(
+            couplings=[
+                TemporalCoupling(
+                    file_a="src/unlisted.py",
+                    file_b="src/strong.py",
+                    co_change_count=3,
+                    commits_a=3,
+                    commits_b=10,
+                )
+            ]
+        )
+    )
+    assert payload["couplings"][0]["role_a"] == "source"
+    assert payload["couplings"][0]["role_b"] == "source"

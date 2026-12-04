@@ -37,6 +37,8 @@ def resolve_review_settings(
     if name is not None:
         profile = config.profiles.get(name)
         if profile is None:
+            if name == "default":
+                return ResolvedReviewSettings(parameters.apply(request), config)
             available = ", ".join(sorted(config.profiles)) or "none"
             raise ConfigurationError(
                 f"Unknown review profile {name!r}; available profiles: {available}"

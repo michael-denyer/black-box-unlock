@@ -187,12 +187,18 @@ def _test_target_stem(path: PurePosixPath) -> str | None:
     return None
 
 
-def _mirrored_test_dir(test_dir: tuple[str, ...]) -> tuple[str, ...]:
-    """Return the package subpath after a test root segment (e.g. tests/unit/core -> ('core',))."""
-    rest = test_dir
+def _mirrored_test_dir(test_dir: tuple[str, ...]) -> tuple[str, ...] | None:
+    """Return the package subpath after a test root segment (e.g. tests/unit/core -> ('core',)).
+
+    Returns None when ``test_dir`` contains no test-container segment (so co-located
+    tests outside ``tests/``/``spec/`` only match their direct sibling directory).
+    """
+    rest: tuple[str, ...] | None = None
     for index, segment in enumerate(test_dir):
         if segment in _TEST_CONTAINER_SEGMENTS:
             rest = test_dir[index + 1 :]
+    if rest is None:
+        return None
     while rest and rest[0] in _TEST_SUBDIR_PREFIXES:
         rest = rest[1:]
     return rest
@@ -216,6 +222,8 @@ def _test_matches_source(
         return True
 
     rel_dir = _mirrored_test_dir(test_dir)
+    if rel_dir is None:
+        return False
     if rel_dir:
         return len(source_dir) >= len(rel_dir) and source_dir[-len(rel_dir) :] == rel_dir
     return source_stem not in _GENERIC_SOURCE_STEMS and is_unique_source_stem

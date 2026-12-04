@@ -175,7 +175,9 @@
     functions.slice(0, 6).forEach(fn => {
       xray.append(evidenceItem(
         fn.name,
-        `${formatInteger(fn.revisions)} revisions · complexity ${Number(fn.complexity || 0).toFixed(1)} · hotspot ${formatInteger(Math.round(fn.hotspot_score || 0))}`,
+        fn.complexity == null
+          ? `${formatInteger(fn.revisions)} revisions · complexity n/a (${fn.score_unavailable_reason || "unavailable"})`
+          : `${formatInteger(fn.revisions)} revisions · complexity ${Number(fn.complexity).toFixed(1)} · hotspot ${formatInteger(Math.round(fn.hotspot_score || 0))}`,
       ));
     });
     if (file.xray_failed) xray.append(text("p", "X-Ray was attempted but failed for this file.", "empty-state"));

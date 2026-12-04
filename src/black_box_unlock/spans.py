@@ -211,85 +211,36 @@ def indentation_spans(source: str) -> list[FunctionSpan]:
     return spans
 
 
+_NON_NEWLINE = re.compile(r"[^\n]")
+
+
+def _build_mask_pattern(
+    *, backticks: bool = False, hash_comments: bool = False, rust_chars: bool = False
+) -> re.Pattern[str]:
+    parts = [r"//[^\n]*", r"/\*[\s\S]*?(?:\*/|\Z)"]
+    if hash_comments:
+        parts.append(r"#[^\n]*")
+    parts.append(r'"(?:\\[\s\S]|[^"\\])*(?:"|\Z)')
+    if backticks:
+        parts.append(r"`[^`]*(?:`|\Z)")
+    parts.append(r"'(?:\\.|[^'\\])'" if rust_chars else r"'(?:\\[\s\S]|[^'\\\n])*(?:'|\n|\Z)")
+    return re.compile("|".join(parts))
+
+
+_MASK_PATTERNS: dict[tuple[bool, bool, bool], re.Pattern[str]] = {
+    (bt, hc, rc): _build_mask_pattern(backticks=bt, hash_comments=hc, rust_chars=rc)
+    for bt in (False, True)
+    for hc in (False, True)
+    for rc in (False, True)
+}
+
+
 def _strip_comments_and_strings(source: str, language: str) -> list[str]:
     """Mask string literals and comments with spaces while keeping line numbers intact."""
-    allow_backticks = language in {"javascript", "golang"}
-    allow_hash = language == "php"
-    is_rust = language == "rust"
-
-    out: list[str] = []
-    i = 0
-    n = len(source)
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            out.append("  ")
-            i += 2
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-        elif ch == "/" and nxt == "*":
-            out.append("  ")
-            i += 2
-            while i < n:
-                if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
-                    out.append("  ")
-                    i += 2
-                    break
-                out.append("\n" if source[i] == "\n" else " ")
-                i += 1
-        elif allow_hash and ch == "#":
-            out.append(" ")
-            i += 1
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-        elif ch == '"' or (allow_backticks and ch == "`"):
-            quote = ch
-            out.append(" ")
-            i += 1
-            while i < n:
-                cur = source[i]
-                if cur == "\\" and quote != "`" and i + 1 < n:
-                    out.append(" ")
-                    out.append("\n" if source[i + 1] == "\n" else " ")
-                    i += 2
-                    continue
-                out.append("\n" if cur == "\n" else " ")
-                i += 1
-                if cur == quote:
-                    break
-        elif ch == "'":
-            if is_rust:
-                # Rust lifetimes ('a, 'static) start with '; only mask char literals ('x', '\n').
-                if i + 2 < n and source[i + 1] != "\\" and source[i + 2] == "'":
-                    out.append("   ")
-                    i += 3
-                    continue
-                if i + 3 < n and source[i + 1] == "\\" and source[i + 3] == "'":
-                    out.append("    ")
-                    i += 4
-                    continue
-                out.append(ch)
-                i += 1
-                continue
-            out.append(" ")
-            i += 1
-            while i < n:
-                cur = source[i]
-                if cur == "\\" and i + 1 < n:
-                    out.append("  ")
-                    i += 2
-                    continue
-                out.append("\n" if cur == "\n" else " ")
-                i += 1
-                if cur == "'" or cur == "\n":
-                    break
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out).splitlines()
+    pattern = _MASK_PATTERNS[
+        (language in {"javascript", "golang"}, language == "php", language == "rust")
+    ]
+    return pattern.sub(lambda m: _NON_NEWLINE.sub(" ", m.group(0)), source).splitlines()
 
 
 def _find_brace_end(stripped: list[str], start_idx: int) -> int | None:

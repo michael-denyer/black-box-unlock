@@ -8,7 +8,6 @@ docs/VALIDATION.md.
 import math
 import random
 import statistics
-import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,11 +15,11 @@ from pydantic import BaseModel
 
 from .complexity import indentation_complexity_text
 from .config import resolve_coupling_policy
-from .core.exceptions import BlackBoxUnlockError, InsufficientHistoryError
+from .core.exceptions import InsufficientHistoryError
 from .git.churn import parse_history_entries
 from .git.defects import bugfix_counts, is_bugfix_message
 from .git.log import Clock, Commit, exclude_bulk, fetch_git_history
-from .git.run import run_git, run_git_bytes
+from .git.run import read_git_blobs, run_git
 
 TOP_DECILE = 0.10
 # The committer date orders history and is what `git log --since` filters on,
@@ -222,39 +221,8 @@ def _cutoff_commit(repo_path: Path, cutoff: datetime) -> str | None:
 
 
 def _tree_contents(repo_path: Path, sha: str, paths: list[str]) -> dict[str, str]:
-    """Read each path's blob at `sha`.
-
-    Paths absent from that tree, or naming a tree (a file later replaced by a
-    directory), are omitted.
-
-    Raises:
-        NotAGitRepoError: If repo_path is not a git repository.
-        GitToolNotFoundError: If the git binary is not installed.
-        BlackBoxUnlockError: If `git cat-file` fails.
-    """
-    if not paths:
-        return {}
-    try:
-        output = run_git_bytes(
-            repo_path,
-            ["cat-file", "--batch"],
-            stdin="".join(f"{sha}:{path}\n" for path in paths).encode(),
-        )
-    except subprocess.CalledProcessError as e:
-        raise BlackBoxUnlockError(f"git cat-file failed: {e.stderr.decode(errors='ignore')}") from e
-    contents: dict[str, str] = {}
-    pos = 0
-    for path in paths:
-        newline = output.index(b"\n", pos)
-        header = output[pos:newline].decode(errors="ignore")
-        pos = newline + 1
-        if header.endswith(" missing"):
-            continue
-        kind, size = header.split(" ")[1:]
-        if kind == "blob":
-            contents[path] = output[pos : pos + int(size)].decode(errors="ignore")
-        pos += int(size) + 1
-    return contents
+    """Read each regular-file path's blob at ``sha`` (skipping symlinks and submodules)."""
+    return read_git_blobs(repo_path, sha, paths, strict=True)
 
 
 def _touches_by_cutoff_name(

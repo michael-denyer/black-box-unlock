@@ -8,7 +8,12 @@ import os
 import subprocess
 from pathlib import Path
 
-from ..core.exceptions import GitToolNotFoundError, NotAGitRepoError, RepositoryPathError
+from ..core.exceptions import (
+    BlackBoxUnlockError,
+    GitToolNotFoundError,
+    NotAGitRepoError,
+    RepositoryPathError,
+)
 
 _UNBORN_HEAD_MARKERS = ("does not have any commits", "bad default revision")
 
@@ -99,10 +104,13 @@ def run_git(
     try:
         result = _run(_git_command(repo_path, args, config), text=True, timeout=timeout)
     except subprocess.CalledProcessError as e:
+        stderr_text = (
+            e.stderr.decode(errors="ignore") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        )
         if (
             tolerate_unborn
             and e.returncode == 128
-            and any(m in e.stderr for m in _UNBORN_HEAD_MARKERS)
+            and any(m in stderr_text for m in _UNBORN_HEAD_MARKERS)
         ):
             return ""
         raise
@@ -179,24 +187,41 @@ def _non_symlink_paths(repo_path: Path, rev: str | None, paths: list[str]) -> li
     return [path for path in paths if path in regular]
 
 
-def read_git_blobs(repo_path: Path, rev: str, paths: list[str]) -> dict[str, str]:
+def read_git_blobs(
+    repo_path: Path,
+    rev: str,
+    paths: list[str],
+    *,
+    strict: bool = False,
+) -> dict[str, str]:
     """Batch-read regular-file blobs at ``rev`` (or ``""`` for the git index).
 
     Missing paths, trees, symlinks (mode 120000), and submodules are omitted.
+    When ``strict=True``, git tree/object lookup failures raise ``BlackBoxUnlockError``.
     """
     if not paths:
         return {}
     try:
         regular_paths = _non_symlink_paths(repo_path, rev, paths)
-    except subprocess.CalledProcessError:
+    except subprocess.CalledProcessError as e:
+        if strict:
+            detail = (
+                e.stderr.decode(errors="ignore")
+                if isinstance(e.stderr, bytes)
+                else (e.stderr or "")
+            )
+            raise BlackBoxUnlockError(f"git cat-file failed: {detail}") from e
         return {}
     if not regular_paths:
         return {}
-    output = run_git_bytes(
-        repo_path,
-        ["cat-file", "--batch"],
-        stdin="".join(f"{rev}:{path}\n" for path in regular_paths).encode(),
-    )
+    try:
+        output = run_git_bytes(
+            repo_path,
+            ["cat-file", "--batch"],
+            stdin="".join(f"{rev}:{path}\n" for path in regular_paths).encode(),
+        )
+    except subprocess.CalledProcessError as e:
+        raise BlackBoxUnlockError(f"git cat-file failed: {e.stderr.decode(errors='ignore')}") from e
     contents: dict[str, str] = {}
     pos = 0
     for path in regular_paths:

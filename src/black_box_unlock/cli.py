@@ -72,8 +72,8 @@ def _print_error(message: object) -> None:
     err_console.print(f"Error: {message}", markup=False, highlight=False)
 
 
-def _parse_fail_on(values: list[str] | None) -> frozenset[str]:
-    """Parse repeatable or comma-separated --fail-on action kinds."""
+def _parse_fail_on(values: list[str] | None, *, flag_name: str = "--fail-on") -> frozenset[str]:
+    """Parse repeatable or comma-separated action kinds for --fail-on / --block-on."""
     if not values:
         return frozenset()
     selected: set[str] = set()
@@ -92,10 +92,10 @@ def _parse_fail_on(values: list[str] | None) -> frozenset[str]:
     if invalid:
         valid = ", ".join([*sorted(_VALID_FAIL_ON_KINDS), "actionable"])
         raise typer.BadParameter(
-            f"Unknown --fail-on action kind(s): {', '.join(invalid)}; valid values: {valid}"
+            f"Unknown {flag_name} action kind(s): {', '.join(invalid)}; valid values: {valid}"
         )
     if not selected:
-        raise typer.BadParameter("--fail-on must name at least one action kind")
+        raise typer.BadParameter(f"{flag_name} must name at least one action kind")
     return frozenset(selected)
 
 
@@ -326,9 +326,9 @@ def review_change_hook(
     ),
 ) -> None:
     """Parse a Claude PreToolUse Bash payload and surface offline review actions before commit/PR."""
-    block_kinds = _parse_fail_on(block_on)
     repo_root: Path | None = None
     try:
+        block_kinds = _parse_fail_on(block_on, flag_name="--block-on")
         payload = json.loads(sys.stdin.read())
         tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
         if not isinstance(tool_input, dict):

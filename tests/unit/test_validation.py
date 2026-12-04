@@ -33,6 +33,28 @@ class TestTreeContents:
         with pytest.raises(BlackBoxUnlockError, match="not a git repository"):
             _tree_contents(tmp_path, "abc", ["a.py"])
 
+    def test_tree_contents_skips_git_symlinks(self, tmp_path):
+        import os
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "A",
+            "GIT_AUTHOR_EMAIL": "a@x.com",
+            "GIT_COMMITTER_NAME": "A",
+            "GIT_COMMITTER_EMAIL": "a@x.com",
+        }
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, env=env)
+        (repo / "real.py").write_text("x = 1\n")
+        (repo / "link.py").symlink_to("real.py")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, env=env)
+
+        blobs = _tree_contents(repo, "HEAD", ["real.py", "link.py"])
+        assert "real.py" in blobs
+        assert "link.py" not in blobs
+
 
 class TestSpearmanRho:
     def test_perfect_monotonic_is_one(self):

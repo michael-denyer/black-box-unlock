@@ -183,6 +183,7 @@ def project_change_review(
             generated_at=analysis.generated_at,
             provenance=change_set.provenance,
             parameters=parameters,
+            warnings=warnings or [],
             ci_status=analysis.ci_status,
         )
 
@@ -229,7 +230,7 @@ def project_change_review(
     )
     actions = [action for rule in RULES if (action := rule(facts)) is not None]
     kept_actions = actions[: parameters.max_actions]
-    return ChangeReview(
+    review = ChangeReview(
         repo=analysis.repo,
         generated_at=analysis.generated_at,
         provenance=change_set.provenance,
@@ -241,3 +242,5 @@ def project_change_review(
         warnings=warnings or [],
         ci_status=analysis.ci_status,
     )
+    review._evaluated_action_kinds = tuple(action.kind for action in actions)
+    return review

@@ -19,5 +19,5 @@ def configure_logging(verbose: bool = False) -> None:  # [4c] Loguru configurati
         sys.stderr,
         level=level,
         format="<level>{level: <8}</level> | {message}",
-        colorize=True,
+        colorize=None,
     )

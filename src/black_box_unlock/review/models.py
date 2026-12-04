@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from ..config import ReviewOverrides
 from ..core.models import CouplingPolicy, SignalStatus
@@ -137,6 +137,13 @@ class InspectCIFailuresAction(BaseModel):
     evidence: list[CIFailureEvidence] = Field(min_length=1, max_length=3)
 
 
+ActionKind = Literal[
+    "check_coupled_paths",
+    "add_or_update_tests",
+    "inspect_ci_failures",
+    "focus_review",
+]
+
 ReviewAction = Annotated[
     CheckCoupledPathsAction | AddOrUpdateTestsAction | InspectCIFailuresAction | FocusReviewAction,
     Field(discriminator="kind"),
@@ -157,6 +164,14 @@ class ChangeReview(BaseModel):
     omitted_actions: int = Field(default=0, ge=0)
     warnings: list[str] = Field(default_factory=list)
     ci_status: SignalStatus
+    _evaluated_action_kinds: tuple[ActionKind, ...] = PrivateAttr(default=())
+
+    @property
+    def all_action_kinds(self) -> tuple[ActionKind, ...]:
+        """All action kinds that fired before ``max_actions`` truncation."""
+        if self._evaluated_action_kinds:
+            return self._evaluated_action_kinds
+        return tuple(action.kind for action in self.actions)
 
 
 class NoChanges(BaseModel):
@@ -167,6 +182,7 @@ class NoChanges(BaseModel):
     generated_at: datetime
     provenance: ChangeProvenance
     parameters: ReviewParameters
+    warnings: list[str] = Field(default_factory=list)
     ci_status: SignalStatus = Field(default_factory=SignalStatus)
 
 

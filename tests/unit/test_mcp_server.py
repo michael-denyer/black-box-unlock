@@ -276,9 +276,10 @@ class TestAnalysisCache:
 
 
 class TestToolRegistration:
-    def test_all_nine_tools_registered(self):
-        names = {t.name for t in asyncio.run(mcp_server.mcp.list_tools())}
-        assert names == {
+    def test_all_ten_tools_registered_with_annotations_and_output_schema(self):
+        tools = asyncio.run(mcp_server.mcp.list_tools())
+        by_name = {t.name: t for t in tools}
+        assert set(by_name) == {
             "get_hotspots",
             "get_repo_overview",
             "get_file_forensics",
@@ -288,7 +289,51 @@ class TestToolRegistration:
             "get_flaky_steps",
             "xray_file",
             "review_change",
+            "doctor",
         }
+        closed_world = {"get_coupled_files", "get_ownership", "xray_file", "doctor"}
+        for name, tool in by_name.items():
+            assert tool.annotations is not None
+            assert tool.annotations.read_only_hint is True
+            assert tool.annotations.destructive_hint is False
+            assert tool.annotations.idempotent_hint is True
+            assert tool.annotations.open_world_hint is (name not in closed_world)
+            assert tool.output_schema is not None
+
+    def test_server_exposes_package_version(self):
+        import json
+        import sys
+
+        from black_box_unlock import __version__
+
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "black_box_unlock.mcp_server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1.0"},
+                    },
+                }
+            )
+            + "\n"
+        )
+        proc.stdin.flush()
+        response = json.loads(proc.stdout.readline())
+        proc.stdin.close()
+        proc.wait(timeout=5)
+        assert response["result"]["serverInfo"]["version"] == __version__
 
 
 class TestErrorsReachTheClient:
@@ -730,3 +775,118 @@ class TestMcpHardeningAndOverview:
         assert "coupled_with" not in out["hotspots"][0]
         assert out["hotspots"][0]["coupled_count"] == 1
         assert "provenance" in out
+
+
+class TestWave1AgentControlHardening:
+    def test_concurrent_cached_tool_calls_do_not_race(self):
+        import sys
+
+        sys.setswitchinterval(1e-6)
+        base = _result()
+        mcp_server._cache.clear()
+
+        async def stress():
+            with (
+                patch("black_box_unlock.mcp_server.run_analysis", return_value=base),
+                patch("black_box_unlock.mcp_server.head_oid", return_value="a" * 40),
+                patch("black_box_unlock.mcp_server.resolve_repo_root", return_value=Path(".")),
+                patch("black_box_unlock.mcp_server.is_shallow", return_value=False),
+            ):
+
+                async def worker(i: int) -> None:
+                    for k in range(50):
+                        await mcp_server.mcp.call_tool(
+                            "get_hotspots",
+                            {"repo_path": ".", "days": (i + k) % 12 + 1, "top_n": 1},
+                            context=None,
+                        )
+
+                await asyncio.gather(*(worker(i) for i in range(12)))
+
+        asyncio.run(stress())
+
+    def test_unshallow_and_mailmap_invalidate_analysis_cache(self, scratch, tmp_path):
+        _commit(scratch, "b.py")
+        clone = tmp_path / "clone"
+        subprocess.run(
+            ["git", "clone", "--depth", "1", f"file://{scratch}", str(clone)],
+            check=True,
+            capture_output=True,
+        )
+        mcp_server._cache.clear()
+        before = mcp_server.get_hotspots(repo_path=str(clone), days=30)
+        assert before["provenance"]["shallow_clone"] is True
+
+        subprocess.run(
+            ["git", "-C", str(clone), "fetch", "--unshallow"], check=True, capture_output=True
+        )
+        after = mcp_server.get_hotspots(repo_path=str(clone), days=30)
+        assert after["provenance"]["shallow_clone"] is False
+        assert after["provenance"]["cached"] is False
+
+        (clone / ".mailmap").write_text("Dev <a@x.com> <b@x.com>\n")
+        after_mailmap = mcp_server.get_hotspots(repo_path=str(clone), days=30)
+        assert after_mailmap["provenance"]["cached"] is False
+
+    @patch("black_box_unlock.mcp_server._analysis")
+    def test_hotspots_and_forensics_surface_ci_status(self, mock_analysis):
+        mock_analysis.return_value = _result()
+
+        hotspots = mcp_server.get_hotspots(repo_path=".", include_ci=True)
+        forensics = mcp_server.get_file_forensics("src/auth.py", repo_path=".", include_ci=True)
+
+        assert hotspots["ci_status"]["state"] == "available"
+        assert forensics["ci_status"]["state"] == "available"
+
+    @patch("black_box_unlock.mcp_server._analysis")
+    def test_coupled_files_and_ownership_never_invoke_ci(self, mock_analysis):
+        mock_analysis.return_value = _result()
+
+        mcp_server.get_coupled_files("src/auth.py", repo_path=".", include_ci=True)
+        assert mock_analysis.call_args.kwargs["include_ci"] is False
+
+        mcp_server.get_ownership("src/auth.py", repo_path=".", include_ci=True)
+        assert mock_analysis.call_args.kwargs["include_ci"] is False
+
+    def test_review_change_base_ref_selects_base_mode_and_rejects_conflict(self, scratch):
+        subprocess.run(
+            ["git", "-C", str(scratch), "checkout", "-b", "feat"],
+            check=True,
+            capture_output=True,
+        )
+        _commit(scratch, "feature.py")
+
+        base_only = mcp_server.review_change(repo_path=str(scratch), base_ref="HEAD~1")
+        assert base_only["kind"] == "review"
+        assert base_only["provenance"]["kind"] == "base"
+
+        with pytest.raises(ToolError, match="base_ref cannot be used with mode='working_tree'"):
+            mcp_server.review_change(repo_path=str(scratch), mode="working_tree", base_ref="HEAD~1")
+
+    def test_doctor_tool_exposes_profiles_and_detects_broken_worktree(self, scratch, tmp_path):
+        (scratch / ".bbu.toml").write_text(
+            'default_profile = "release"\n\n'
+            "[coupling]\nmin_ratio = 0.5\n\n"
+            "[profiles.release]\ndays = 180\ninclude_ci = true\n"
+        )
+        healthy = mcp_server.doctor(repo_path=str(scratch))
+        assert healthy["ok"] is True
+        assert healthy["config"]["config_path"] == ".bbu.toml"
+        assert healthy["config"]["default_profile"] == "release"
+        assert healthy["config"]["coupling"]["min_ratio"] == 0.5
+        assert healthy["config"]["profile_details"] == {
+            "release": {"days": 180, "include_ci": True}
+        }
+
+        broken = tmp_path / "broken_wt"
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: /nonexistent/worktree\n")
+        unhealthy = mcp_server.doctor(repo_path=str(broken))
+        assert unhealthy["ok"] is False
+        assert unhealthy["checks"]["repository"] is False
+
+        with pytest.raises(ToolError) as raised:
+            asyncio.run(
+                mcp_server.mcp.call_tool("get_hotspots", {"repo_path": str(broken)}, context=None)
+            )
+        assert not isinstance(raised.value, UnexpectedToolError)

@@ -827,3 +827,85 @@ def test_run_change_review_surfaces_commit_shas_and_per_file_test_gap(tmp_path):
     assert test_action.evidence.source_paths == ["src/billing.py"]
     assert test_action.evidence.changed_test_paths == ["tests/test_auth.py"]
     assert test_action.evidence.related_test_paths == ["tests/test_billing.py"]
+
+
+def test_changed_coupling_orientation_is_independent_of_alphabetical_order(tmp_path):
+    """Editing both sides of a coupling must not flip policy when test dir sorts before src."""
+    import subprocess
+
+    def run_for(test_dir: str):
+        repo = tmp_path / f"repo_{test_dir}"
+        repo.mkdir()
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+        git("init", "-b", "main")
+        git("config", "user.email", "dev@example.com")
+        git("config", "user.name", "Dev")
+        (repo / "src").mkdir()
+        (repo / test_dir).mkdir()
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_widget.py").write_text("assert True\n")
+        for i in range(8):
+            (repo / test_dir / "test_suite.py").write_text(f"assert {i} == {i}\n")
+            git("add", ".")
+            git("commit", "-m", f"suite {i}")
+        for i in range(2):
+            (repo / "src" / "widget.py").write_text(f"v = {i}\n")
+            (repo / test_dir / "test_suite.py").write_text(f"assert {i + 10} == {i + 10}\n")
+            git("add", ".")
+            git("commit", "-m", f"widget {i}")
+        (repo / "src" / "widget.py").write_text("v = 99\n")
+        (repo / test_dir / "test_suite.py").write_text("assert 99 == 99\n")
+        return run_change_review(repo, ChangeReviewRequest(selector=WorkingTreeChange()))
+
+    res_a = run_for("a_tests")
+    res_z = run_for("z_tests")
+
+    assert isinstance(res_a, ChangeReview)
+    assert isinstance(res_z, ChangeReview)
+    assert len(res_a.couplings) == len(res_z.couplings) == 1
+    assert res_a.actions == res_z.actions == []
+
+
+def test_profiles_default_table_applies_without_explicit_default_profile(tmp_path):
+    (tmp_path / ".bbu.toml").write_text("[profiles.default]\ndays = 180\nmax_actions = 1\n")
+
+    with patch("black_box_unlock.review.run.collect_change_set", return_value=_change_set()):
+        result = run_change_review(tmp_path, ChangeReviewRequest(selector=WorkingTreeChange()))
+
+    assert isinstance(result, NoChanges)
+    assert result.parameters.profile == "default"
+    assert result.parameters.days == 180
+    assert result.parameters.max_actions == 1
+
+
+def test_no_changes_in_shallow_clone_carries_shallow_warning(tmp_path):
+    import subprocess
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    for cmd in (
+        ["init", "-b", "main"],
+        ["config", "user.email", "dev@example.com"],
+        ["config", "user.name", "Dev"],
+    ):
+        subprocess.run(["git", "-C", str(origin), *cmd], check=True, capture_output=True)
+    for i in range(2):
+        (origin / "a.py").write_text(f"x = {i}\n")
+        subprocess.run(["git", "-C", str(origin), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(origin), "commit", "-m", f"c{i}"], check=True, capture_output=True
+        )
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--depth", "1", f"file://{origin}", str(shallow)],
+        check=True,
+        capture_output=True,
+    )
+
+    result = run_change_review(shallow, ChangeReviewRequest(selector=WorkingTreeChange()))
+
+    assert isinstance(result, NoChanges)
+    assert any("shallow clone" in warning for warning in result.warnings)

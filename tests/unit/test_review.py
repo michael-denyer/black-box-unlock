@@ -530,3 +530,67 @@ def test_diffuse_ownership_triggers_focus_review_with_the_share_as_evidence():
     assert _focus_paths(result) == ["src/diffuse.py"]
     focus = next(a for a in result.actions if a.kind == "focus_review")
     assert focus.evidence[0].main_author_share == 0.3
+
+
+def test_review_ranks_coupled_paths_by_directional_rate_lower_bound(tmp_path):
+    """Stronger directional partners must outrank weaker leaves with smaller denominators."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    git("config", "user.email", "dev@example.com")
+    git("config", "user.name", "Dev")
+
+    for i in range(20):
+        (repo / "hub.py").write_text(f"x = {i}\n")
+        if i < 16:
+            (repo / "strong_partner.py").write_text(f"s = {i}\n")
+        if i < 6:
+            for leaf in ("leaf_1.py", "leaf_2.py", "leaf_3.py"):
+                (repo / leaf).write_text(f"l = {i}\n")
+        git("add", ".")
+        git("commit", "-m", f"commit {i}")
+    for i in range(4):
+        (repo / "strong_partner.py").write_text(f"solo = {i}\n")
+        git("add", ".")
+        git("commit", "-m", f"solo {i}")
+
+    (repo / "hub.py").write_text("x = 999\n")
+    result = run_change_review(repo, ChangeReviewRequest(selector=WorkingTreeChange()))
+    action = next(a for a in result.actions if a.kind == "check_coupled_paths")
+
+    assert action.evidence[0].coupled_path == "strong_partner.py"
+    assert action.evidence[0].rate_lower_bound > action.evidence[1].rate_lower_bound
+
+
+def test_staged_review_reads_complexity_from_git_index(tmp_path):
+    """--staged review scores the staged blob, not unstaged working-tree edits."""
+    import subprocess
+
+    from black_box_unlock.git.changes import StagedChange
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    git("config", "user.email", "dev@example.com")
+    git("config", "user.name", "Dev")
+    (repo / "mod.py").write_text("x = 1\n")
+    git("add", "mod.py")
+    git("commit", "-m", "init")
+
+    (repo / "mod.py").write_text("def f():\n    if True:\n        if True:\n            return 1\n")
+    git("add", "mod.py")
+    (repo / "mod.py").write_text("x = 2\n")
+
+    result = run_change_review(repo, ChangeReviewRequest(selector=StagedChange()))
+
+    assert result.files[0].evidence.complexity == 6.0

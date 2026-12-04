@@ -17,6 +17,15 @@ class FunctionSpan:
     end: int
 
 
+def _python_span_name(node: ast.FunctionDef | ast.AsyncFunctionDef, prefix: str) -> str:
+    """Build a qualified name, keeping @prop.setter / @prop.deleter distinct from @property."""
+    base = f"{prefix}{node.name}"
+    for decorator in node.decorator_list:
+        if isinstance(decorator, ast.Attribute) and decorator.attr in {"setter", "deleter"}:
+            return f"{base}.{decorator.attr}"
+    return base
+
+
 def python_spans(source: str) -> list[FunctionSpan]:
     """Extract exact function spans via ast.
 
@@ -25,15 +34,18 @@ def python_spans(source: str) -> list[FunctionSpan]:
     """
     tree = ast.parse(source)
     spans: list[FunctionSpan] = []
+    seen: dict[str, int] = {}
 
     def visit(node: ast.AST, prefix: str) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
                 start = child.decorator_list[0].lineno if child.decorator_list else child.lineno
-                spans.append(
-                    FunctionSpan(f"{prefix}{child.name}", start, child.end_lineno or start)
-                )
-                visit(child, f"{prefix}{child.name}.")
+                raw_name = _python_span_name(child, prefix)
+                count = seen.get(raw_name, 0) + 1
+                seen[raw_name] = count
+                name = raw_name if count == 1 else f"{raw_name}#{count}"
+                spans.append(FunctionSpan(name, start, child.end_lineno or start))
+                visit(child, f"{name}.")
             elif isinstance(child, ast.ClassDef):
                 visit(child, f"{prefix}{child.name}.")
             else:

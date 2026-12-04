@@ -255,3 +255,68 @@ class TestRunSnapshotTruncation:
 
         assert analysis.status.state == SignalState.partial
         assert any("truncated" in error for error in analysis.status.errors)
+
+
+class TestFlakyRateBaselineSampling:
+    @patch("black_box_unlock.cicd.github_actions.fetch_jobs_for_run")
+    @patch("black_box_unlock.cicd.github_actions.fetch_workflow_runs")
+    def test_single_attempt_runs_in_flaky_workflow_enter_denominator(
+        self, mock_runs, mock_jobs, tmp_path
+    ):
+        runs = [_run(i, conclusion="success", run_attempt=1) for i in range(1, 20)] + [
+            _run(20, conclusion="success", run_attempt=2)
+        ]
+        mock_runs.return_value = (runs, False)
+
+        def fake_jobs(run_id: int, repo_path: Path):
+            if run_id == 20:
+                return [
+                    WorkflowJob.model_validate(
+                        {
+                            "name": "test",
+                            "run_attempt": 1,
+                            "steps": [
+                                {
+                                    "name": "pytest",
+                                    "conclusion": "failure",
+                                    "completed_at": "2026-06-20T10:00:00Z",
+                                }
+                            ],
+                        }
+                    ),
+                    WorkflowJob.model_validate(
+                        {
+                            "name": "test",
+                            "run_attempt": 2,
+                            "steps": [
+                                {
+                                    "name": "pytest",
+                                    "conclusion": "success",
+                                    "completed_at": "2026-06-20T10:05:00Z",
+                                }
+                            ],
+                        }
+                    ),
+                ]
+            return [
+                WorkflowJob.model_validate(
+                    {
+                        "name": "test",
+                        "run_attempt": 1,
+                        "steps": [
+                            {
+                                "name": "pytest",
+                                "conclusion": "success",
+                                "completed_at": f"2026-06-{run_id:02d}T10:00:00Z",
+                            }
+                        ],
+                    }
+                )
+            ]
+
+        mock_jobs.side_effect = fake_jobs
+        result = collect_ci_signals(tmp_path)
+
+        (step,) = result.flaky_steps
+        assert (step.runs, step.flaky_runs) == (20, 1)
+        assert step.flaky_rate == 0.05

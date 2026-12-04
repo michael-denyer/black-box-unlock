@@ -22,6 +22,7 @@ class OwnershipRisk(str, Enum):
     owned = "owned"
     shared = "shared"
     diffuse = "diffuse"
+    unowned = "unowned"
     orphaned = "orphaned"
 
 
@@ -35,15 +36,18 @@ class _OwnershipFacts(Protocol):
 def ownership_risk(ownership: _OwnershipFacts) -> OwnershipRisk:
     """Classify authorship spread from author count and the main author's share.
 
+    - unowned: zero human authors in the window (e.g., bot-only commits).
     - diffuse: more than HIGH_RISK_AUTHOR_THRESHOLD authors and the main
       author holds less than half of the non-bot commits.
     - shared: more than the threshold, but one author holds at least half.
-    - owned: the threshold or fewer authors.
+    - owned: 1 to HIGH_RISK_AUTHOR_THRESHOLD human authors.
     - orphaned: never returned here. It needs a last-active date that is
       judged against today, and the analysis window bounds ``last_active``:
       a file untouched for the whole window has no commits and no record.
       A consumer can compare ``last_active`` with the window end later.
     """
+    if ownership.author_count == 0:
+        return OwnershipRisk.unowned
     if ownership.author_count <= HIGH_RISK_AUTHOR_THRESHOLD:
         return OwnershipRisk.owned
     if is_diffuse(ownership.author_count, ownership.main_author_share):

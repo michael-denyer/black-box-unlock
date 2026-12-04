@@ -52,9 +52,9 @@ Register the MCP server in Claude Code (`.mcp.json`):
 { "mcpServers": { "black-box-unlock": { "command": "bbu-mcp" } } }
 ```
 
-Tools: `get_hotspots`, `get_file_forensics`, `get_coupled_files`,
-`get_ownership`, `get_ci_failures`, `get_flaky_steps`, `xray_file`,
-`review_change`.
+Tools: `get_repo_overview`, `get_hotspots`, `get_file_forensics`,
+`get_coupled_files`, `get_ownership`, `get_ci_failures`, `get_flaky_steps`,
+`xray_file`, `review_change`.
 Each file carries a `path_role` (`source`, `test`, `docs`, and so on), and
 `get_hotspots` accepts `roles` to keep only those roles, for example
 `roles=["source"]` to drop tests from the ranking. See

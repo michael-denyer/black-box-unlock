@@ -42,13 +42,22 @@ UNPARSEABLE_SNAPSHOT = "current snapshot could not be parsed"
 HEADER_ONLY_ATTRIBUTION = "no span attribution for this language"
 
 _COMMIT_MARKER = "\x01"
-_PRETTY_FORMAT = f"{_COMMIT_MARKER}%H"
+_DAG_SEPARATOR = "\x1f"
+_PRETTY_FORMAT = f"{_COMMIT_MARKER}%H{_DAG_SEPARATOR}%P"
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
-_HEADER_DEF_RE = re.compile(r"\bdef\s+(\w+)")
+_HEADER_DEF_RE = re.compile(r"\bdef\s+([\w.]+[?!=]?)")
 
-# Conservative map of extensions to git's built-in diff drivers (userdiff.c).
+# Map of extensions to git diff drivers (built-in userdiff.c plus custom xfuncname below).
 DIFF_DRIVERS = {
     ".py": "python",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "javascript",
+    ".tsx": "javascript",
+    ".mts": "javascript",
+    ".cts": "javascript",
     ".go": "golang",
     ".java": "java",
     ".kt": "kotlin",
@@ -79,6 +88,19 @@ DIFF_DRIVERS = {
     ".scm": "scheme",
 }
 
+# POSIX ERE xfuncname patterns for drivers git's userdiff.c does not bundle.
+_CUSTOM_XFUNCNAME = {
+    "javascript": (
+        "^[ \t]*("
+        "(export[ \t]+(default[ \t]+)?)?(async[ \t]+)?function[ \t*]+[A-Za-z_$][A-Za-z0-9_$]*|"
+        "(export[ \t]+(default[ \t]+)?)?(abstract[ \t]+)?class[ \t]+[A-Za-z_$][A-Za-z0-9_$]*|"
+        "(export[ \t]+)?(const|let|var)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=[ \t]*(async[ \t]+)?(\\([^)]*\\)|[A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=>|"
+        "(export[ \t]+)?(const|let|var)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=[ \t]*(async[ \t]+)?function[ \t*(]|"
+        "(public|private|protected|static|readonly|async|get|set)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*\\([^)]*\\)[^{;]*\\{"
+        ").*$"
+    ),
+}
+
 
 @dataclass(frozen=True)
 class Hunk:
@@ -98,6 +120,7 @@ class CommitPatch:
     created: bool = (
         False  # the patch adds the file; --follow keeps walking past this into a reused name
     )
+    parents: tuple[str, ...] = ()
 
 
 def _attributes_content() -> str:
@@ -119,21 +142,30 @@ def _until_creation(commits: list[CommitPatch]) -> list[CommitPatch]:
     return commits
 
 
-def parse_patch_log(output: str) -> list[CommitPatch]:
-    """Parse `git log -p -U0 --pretty=<marker>%H` output into commits with hunks.
-
-    The ``--- a/`` and ``+++ b/`` lines before a commit's first hunk name the
-    file on each side, which differ on a rename that ``--follow`` crossed.
-    Commits without hunks (binary changes, merges, pure renames) are dropped.
-    """
+def _parse_patch_log_raw(output: str) -> list[CommitPatch]:
+    """Parse patch log keeping zero-hunk creation and pure-rename commits for boundary/rename detection."""
     commits: list[CommitPatch] = []
     current: CommitPatch | None = None
     for line in output.splitlines():
         if line.startswith(_COMMIT_MARKER):
-            current = CommitPatch(sha=line[1:].strip())
+            header = line[1:].strip()
+            if _DAG_SEPARATOR in header:
+                sha, parents_str = header.split(_DAG_SEPARATOR, 1)
+                parents = tuple(parents_str.split())
+            else:
+                sha, parents = header, ()
+            current = CommitPatch(sha=sha, parents=parents)
             commits.append(current)
-        elif current is not None and not current.hunks and line.startswith("--- /dev/null"):
+        elif (
+            current is not None
+            and not current.hunks
+            and line.startswith(("--- /dev/null", "new file mode "))
+        ):
             current.created = True
+        elif current is not None and not current.hunks and line.startswith("rename from "):
+            current.old_path = line[len("rename from ") :].rstrip("\t")
+        elif current is not None and not current.hunks and line.startswith("rename to "):
+            current.new_path = line[len("rename to ") :].rstrip("\t")
         elif current is not None and not current.hunks and line.startswith(("--- a/", "+++ b/")):
             path = line[len("--- a/") :].rstrip("\t")
             if line.startswith("-"):
@@ -152,7 +184,18 @@ def parse_patch_log(output: str) -> list[CommitPatch]:
                         header=m.group(5).strip(),
                     )
                 )
-    return [c for c in commits if c.hunks]
+    return commits
+
+
+def parse_patch_log(output: str) -> list[CommitPatch]:
+    """Parse `git log -p -U0 --pretty=<marker>%H` output into commits with hunks.
+
+    The ``--- a/`` and ``+++ b/`` lines before a commit's first hunk name the
+    file on each side, which differ on a rename that ``--follow`` crossed.
+    Creation boundaries (including zero-byte ``new file mode`` commits) are
+    respected before dropping commits without hunks.
+    """
+    return [c for c in _until_creation(_parse_patch_log_raw(output)) if c.hunks]
 
 
 def _header_name(header: str) -> str | None:
@@ -195,33 +238,107 @@ def _attribute_hunk(
     return out
 
 
-def _git_patch_log(repo_path: Path, file_path: str, days: int) -> str:
-    """Run one `git log --follow -p -U0` pass for the file, with diff drivers injected.
+def _git_patch_log(
+    repo_path: Path,
+    file_path: str,
+    days: int,
+    *,
+    extra_paths: list[str] | None = None,
+) -> str:
+    """Run one `git log -p -U0` pass with diff drivers injected.
 
-    ``--follow`` continues the history across renames using git's default
-    similarity threshold (50%).
+    When ``extra_paths`` is None, runs ``--follow`` on ``file_path`` (50%
+    similarity rename tracking). When ``extra_paths`` is provided, queries
+    ``[file_path, *extra_paths]`` without ``--follow`` in ``--topo-order`` so
+    sibling-branch edits on renamed paths merged into HEAD are recovered.
     """
     attrs = tempfile.NamedTemporaryFile("w", suffix=".gitattributes", delete=False)
     attrs.write(_attributes_content())
     attrs.close()
     try:
+        args = ["log", f"--since={days} days ago"]
+        if extra_paths:
+            args.append("--topo-order")
+        else:
+            args.append("--follow")
+        args += [
+            "-p",
+            "-U0",
+            f"--pretty=format:{_PRETTY_FORMAT}",
+            "--",
+            file_path,
+            *(extra_paths or []),
+        ]
         return run_git(
             repo_path,
-            [
-                "log",
-                f"--since={days} days ago",
-                "--follow",
-                "-p",
-                "-U0",
-                f"--pretty=format:{_PRETTY_FORMAT}",
-                "--",
-                file_path,
+            args,
+            config=[
+                f"core.attributesFile={attrs.name}",
+                *(
+                    f"diff.{driver}.xfuncname={pattern}"
+                    for driver, pattern in _CUSTOM_XFUNCNAME.items()
+                ),
             ],
-            config=[f"core.attributesFile={attrs.name}"],
             tolerate_unborn=True,
         )
     finally:
         Path(attrs.name).unlink(missing_ok=True)
+
+
+def _recover_merged_rename_commits(
+    repo_path: Path,
+    file_path: str,
+    days: int,
+    raw_follow: list[CommitPatch],
+) -> list[CommitPatch]:
+    """Recover sibling-branch commits on former paths that `git log --follow` skips across merges."""
+    rename_sha_by_old: dict[str, str] = {}
+    for commit in raw_follow:
+        if commit.old_path and commit.old_path != (commit.new_path or file_path):
+            rename_sha_by_old.setdefault(commit.old_path, commit.sha)
+    if not rename_sha_by_old:
+        return [c for c in raw_follow if c.hunks]
+
+    creation_sha = next((c.sha for c in raw_follow if c.created), None)
+    follow_shas = {c.sha for c in raw_follow}
+    multi_raw = _parse_patch_log_raw(
+        _git_patch_log(repo_path, file_path, days, extra_paths=sorted(rename_sha_by_old))
+    )
+    if creation_sha is not None:
+        for i, commit in enumerate(multi_raw):
+            if commit.sha == creation_sha:
+                multi_raw = multi_raw[: i + 1]
+                break
+
+    idx = {commit.sha: i for i, commit in enumerate(multi_raw)}
+    anc = [1 << i for i in range(len(multi_raw))]
+    for i in range(len(multi_raw) - 1, -1, -1):
+        for parent_sha in multi_raw[i].parents:
+            p_idx = idx.get(parent_sha)
+            if p_idx is not None:
+                anc[i] |= anc[p_idx]
+
+    recovered: list[CommitPatch] = []
+    for i, commit in enumerate(multi_raw):
+        if commit.sha in follow_shas or not commit.hunks:
+            continue
+        touched_path = commit.new_path or commit.old_path
+        rename_sha = rename_sha_by_old.get(touched_path or "")
+        if rename_sha is None:
+            continue
+        rename_idx = idx.get(rename_sha)
+        # Skip commits strictly newer than the rename (a reused path with the same name).
+        if rename_idx is not None and (anc[i] & (1 << rename_idx)):
+            continue
+        recovered.append(commit)
+
+    base = [c for c in raw_follow if c.hunks]
+    if not recovered:
+        return base
+    # Preserve multi_raw newest-first topological ordering across combined commits.
+    keep_by_sha = {c.sha: c for c in [*base, *recovered]}
+    ordered = [keep_by_sha.pop(c.sha) for c in multi_raw if c.sha in keep_by_sha]
+    return [*ordered, *keep_by_sha.values()]
 
 
 def _show(repo_path: Path, sha: str, file_path: str) -> str | None:
@@ -332,7 +449,8 @@ def xray_file(
             functions=[],
             skipped=UNSUPPORTED_LANGUAGE,
         )
-    commits = _until_creation(parse_patch_log(_git_patch_log(repo_path, file_path, days)))
+    raw_follow = _until_creation(_parse_patch_log_raw(_git_patch_log(repo_path, file_path, days)))
+    commits = _recover_merged_rename_commits(repo_path, file_path, days, raw_follow)
     cap_hit = len(commits) > rev_cap
     commits = commits[:rev_cap]  # git log emits newest first
     is_python = file_path.endswith(".py")

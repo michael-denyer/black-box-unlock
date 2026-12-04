@@ -10,16 +10,21 @@ from pathlib import Path
 
 import typer
 from loguru import logger
+from pydantic import ValidationError
 from rich.console import Console
 
 from black_box_unlock import __version__, guard, validation
 from black_box_unlock.analysis import SHALLOW_CLONE_WARNING, export_to_json, run_analysis
 from black_box_unlock.config import load_project_config, resolve_coupling_policy
-from black_box_unlock.core.exceptions import BlackBoxUnlockError, RepositoryPathError
+from black_box_unlock.core.exceptions import (
+    BlackBoxUnlockError,
+    NotAGitRepoError,
+    RepositoryPathError,
+)
 from black_box_unlock.core.logging import configure_logging
 from black_box_unlock.git import xray as xray_mod
 from black_box_unlock.git.changes import ChangeMode, ChangeSelector, selector_for
-from black_box_unlock.git.run import is_shallow, relative_to_repo, repo_toplevel
+from black_box_unlock.git.run import is_shallow, relative_to_repo, repo_toplevel, resolve_repo_root
 from black_box_unlock.review import ChangeReview, ChangeReviewRequest, run_change_review
 from black_box_unlock.visualization.html import generate_html_report
 
@@ -74,7 +79,7 @@ def _warn_if_shallow(repo_path: Path) -> None:
 
 @app.command()
 def analyze_repo(  # [1a.1] Main analysis command
-    days: int = typer.Option(30, help="Days of git history to analyze"),
+    days: int = typer.Option(30, min=1, help="Days of git history to analyze"),
     output: OutputFormat = typer.Option(OutputFormat.json, help="Output format: json, html"),
     min_coupling: float | None = typer.Option(
         None, min=0.0, max=1.0, help="Minimum coupling ratio to include (default 0.3)"
@@ -90,7 +95,7 @@ def analyze_repo(  # [1a.1] Main analysis command
     no_ci: bool = typer.Option(False, "--no-ci", help="Skip CI failure analysis"),
     repo: Path = typer.Option(Path("."), "--repo", help="Path to the git repository to analyze"),
     xray_top: int = typer.Option(
-        5, "--xray-top", help="Auto X-Ray the top N hotspot files (0 disables)"
+        5, "--xray-top", min=0, help="Auto X-Ray the top N hotspot files (0 disables)"
     ),
 ) -> None:
     """Analyze repository git history for code forensics.
@@ -98,8 +103,11 @@ def analyze_repo(  # [1a.1] Main analysis command
     Extracts file churn, temporal coupling, and ownership patterns
     from git history. Based on 'Your Code as a Crime Scene' methodology.
     """
-    repo_path = repo
     try:
+        try:
+            repo_path = resolve_repo_root(repo)
+        except NotAGitRepoError:
+            repo_path = repo
         result = run_analysis(
             repo_path,
             days=days,
@@ -143,6 +151,46 @@ def _print_hook_context(warnings: list[str]) -> None:
         )
 
 
+def _enclosing_repo_for_path(raw_path: str) -> Path | None:
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        return None
+    probe = candidate.parent
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if not probe.exists():
+        return None
+    try:
+        return resolve_repo_root(probe)
+    except NotAGitRepoError:
+        return None
+
+
+def _hook_repo_root(raw_path: str, repo: Path, payload_cwd: object) -> Path:
+    """Resolve the repository root for a PostToolUse hook payload.
+
+    Prefer the edited absolute path's enclosing repository when --repo is at its
+    default (handling linked worktrees and multi-repo parent workspaces), or
+    when --repo itself is not a git repository.
+    """
+    if repo == Path("."):
+        from_path = _enclosing_repo_for_path(raw_path)
+        if from_path is not None:
+            return from_path
+        if isinstance(payload_cwd, str) and payload_cwd:
+            try:
+                return resolve_repo_root(Path(payload_cwd))
+            except NotAGitRepoError:
+                pass
+    try:
+        return repo_toplevel(repo.resolve())
+    except NotAGitRepoError:
+        from_path = _enclosing_repo_for_path(raw_path)
+        if from_path is not None:
+            return from_path
+        raise
+
+
 @app.command()
 def coupling_guard(
     file: str = typer.Argument(..., help="Repo-relative path of the edited file"),
@@ -161,8 +209,13 @@ def coupling_guard(
     to say, nothing otherwise. Never fails - a guard must not break an edit.
     """
     try:
+        try:
+            repo_root = resolve_repo_root(repo)
+        except NotAGitRepoError:
+            repo_root = repo
+        rel_path = relative_to_repo(repo_root, file)
         warnings = guard.coupling_warnings(
-            file, repo, resolve_coupling_policy(repo, min_ratio=threshold)
+            rel_path, repo_root, resolve_coupling_policy(repo_root, min_ratio=threshold)
         )
     except Exception as e:
         # A guard must never break the edit it observes; degrade to silence — but
@@ -180,18 +233,24 @@ def coupling_guard_hook(
 
     Failures exit 0 and append one line to the repository's hook log.
     """
+    repo_root: Path | None = None
     try:
         payload = json.loads(sys.stdin.read())
         raw_path = payload.get("tool_input", {}).get("file_path")
         if not isinstance(raw_path, str) or not raw_path:
             return
-        repo_root = repo_toplevel(repo.resolve())
-        warnings = guard.coupling_warnings(relative_to_repo(repo_root, raw_path), repo_root)
+        repo_root = _hook_repo_root(raw_path, repo, payload.get("cwd"))
+        rel_path = relative_to_repo(repo_root, raw_path)
+        warnings = guard.coupling_warnings(
+            rel_path,
+            repo_root,
+            exclude_paths=guard.modified_paths(repo_root),
+        )
     except RepositoryPathError:
         return
     except Exception as error:
         logger.warning("coupling guard hook skipped: {}", error)
-        guard.record_hook_failure(repo, error)
+        guard.record_hook_failure(repo_root or repo, error)
         return
     _print_hook_context(warnings)
 
@@ -218,6 +277,7 @@ def review_change_command(
     days: int | None = typer.Option(
         None,
         "--days",
+        min=1,
         help="Override the profile's history window",
     ),
     min_coupling: float | None = typer.Option(
@@ -240,10 +300,14 @@ def review_change_command(
     ),
 ) -> None:
     """Review the selected change and emit at most three evidence-backed actions."""
-    selector = _review_selector(base, staged, working_tree)
     try:
+        selector = _review_selector(base, staged, working_tree)
+        try:
+            repo_root = resolve_repo_root(repo)
+        except NotAGitRepoError:
+            repo_root = repo
         result = run_change_review(
-            repo,
+            repo_root,
             ChangeReviewRequest(
                 selector=selector,
                 profile=profile,
@@ -253,8 +317,8 @@ def review_change_command(
                 include_ci=include_ci,
             ),
         )
-        _warn_if_shallow(repo)
-    except BlackBoxUnlockError as error:
+        _warn_if_shallow(repo_root)
+    except (BlackBoxUnlockError, ValidationError) as error:
         console.print(f"[red]Error:[/red] {error}")
         raise typer.Exit(code=1) from error
     if isinstance(result, ChangeReview) and result.omitted_actions:
@@ -273,19 +337,23 @@ def doctor(
     """Report whether local review dependencies are available."""
     resolved = repo.resolve()
     try:
-        hook_log: Path | None = guard.hook_log_path(resolved)
+        repo_root: Path | None = resolve_repo_root(resolved)
+    except (BlackBoxUnlockError, OSError):
+        repo_root = None
+    try:
+        hook_log: Path | None = guard.hook_log_path(repo_root or resolved)
     except (BlackBoxUnlockError, OSError, subprocess.CalledProcessError):
         hook_log = None
     hook_log_last_line = guard.last_hook_failure(hook_log) if hook_log is not None else None
     config_error: str | None = None
     try:
-        config = load_project_config(resolved)
+        config = load_project_config(repo_root or resolved)
     except BlackBoxUnlockError as error:
         config = None
         config_error = str(error)
     checks = {
         "git": shutil.which("git") is not None,
-        "repository": (resolved / ".git").exists(),
+        "repository": repo_root is not None,
         "bbu": shutil.which("bbu") is not None,
         "bbu_mcp": shutil.which("bbu-mcp") is not None,
         "gh_optional": shutil.which("gh") is not None,
@@ -360,7 +428,7 @@ def validate(
     repos: list[Path] = typer.Option(
         [Path(".")], "--repo", help="Repository to validate (repeatable)"
     ),
-    days: int = typer.Option(730, help="Total days of history (train + test halves)"),
+    days: int = typer.Option(730, min=1, help="Total days of history (train + test halves)"),
     split: float = typer.Option(0.5, help="Fraction of the window forming the train half"),
     json_output: bool = typer.Option(False, "--json", help="Emit results as JSON"),
 ) -> None:
@@ -372,7 +440,11 @@ def validate(
     results = []
     for repo in repos:
         try:
-            results.append(validation.validate_repo(repo, days=days, split=split))
+            try:
+                repo_root = resolve_repo_root(repo)
+            except NotAGitRepoError:
+                repo_root = repo
+            results.append(validation.validate_repo(repo_root, days=days, split=split))
         except BlackBoxUnlockError as e:
             console.print(f"[red]Error:[/red] {repo}: {e}")
     usable = [r for r in results if not r.insufficient_data]
@@ -398,8 +470,8 @@ def validate(
 def xray(
     file: str = typer.Argument(..., help="Repo-relative path of the file to X-Ray"),
     repo: Path = typer.Option(Path("."), "--repo", help="Repository root"),
-    days: int = typer.Option(365, help="Days of history to analyze"),
-    cap: int = typer.Option(200, "--cap", help="Maximum revisions to analyze"),
+    days: int = typer.Option(365, min=1, help="Days of history to analyze"),
+    cap: int = typer.Option(200, "--cap", min=1, help="Maximum revisions to analyze"),
     min_coupling: float = typer.Option(
         0.3,
         "--min-coupling",
@@ -414,7 +486,14 @@ def xray(
     reports function pairs that change together. JSON to stdout.
     """
     try:
-        result = xray_mod.xray_file(repo, file, days=days, rev_cap=cap, min_coupling=min_coupling)
+        try:
+            repo_root = resolve_repo_root(repo)
+        except NotAGitRepoError:
+            repo_root = repo
+        rel_path = relative_to_repo(repo_root, file)
+        result = xray_mod.xray_file(
+            repo_root, rel_path, days=days, rev_cap=cap, min_coupling=min_coupling
+        )
     except BlackBoxUnlockError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from e

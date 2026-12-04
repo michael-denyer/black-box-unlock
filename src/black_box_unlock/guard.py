@@ -6,8 +6,10 @@ ownership, defect, CI, or X-Ray analysis.
 """
 
 import os
+import subprocess
 import tempfile
 import time
+from collections.abc import Collection
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -167,11 +169,37 @@ def _load_or_build_cache(repo_path: Path, policy: CouplingPolicy) -> CouplingSna
     return snapshot
 
 
+def modified_paths(repo_path: Path) -> frozenset[str]:
+    """Return repo-relative paths already modified, staged, or untracked in the working tree."""
+    try:
+        output = run_git(repo_path, ["status", "--porcelain", "-z", "-uall"])
+    except (subprocess.CalledProcessError, OSError):
+        return frozenset()
+    fields = output.split("\0")
+    paths: set[str] = set()
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        status = entry[:2]
+        path = entry[3:]
+        if path:
+            paths.add(path)
+        if ("R" in status or "C" in status) and index < len(fields):
+            # In porcelain v1 -z, rename/copy emits new_path then NUL then old_path.
+            index += 1
+    return frozenset(paths)
+
+
 def coupling_warnings(  # [1c] Coupling guard for the edit hook
     file_path: str,
     repo_path: Path,
     policy: CouplingPolicy | None = None,
     top: int = 3,
+    *,
+    exclude_paths: Collection[str] | None = None,
 ) -> list[str]:
     """Return warnings for files strongly coupled to file_path.
 
@@ -180,25 +208,29 @@ def coupling_warnings(  # [1c] Coupling guard for the edit hook
     ``policy.min_shared_revisions`` shared revisions. Editing a hub therefore
     stays quiet about leaves it once touched, while editing a leaf that always
     moves with the hub warns. Results are sorted by ``rate_lower_bound``, shared
-    revisions, observed ratio, and path. At most ``top`` detailed warnings are
-    returned, followed by a summary when more matches exist.
+    revisions, observed ratio, and path. Partners in ``exclude_paths`` (such as
+    files already modified in the working tree) are suppressed. At most ``top``
+    detailed warnings are returned, followed by a summary when more matches exist.
 
     Args:
         file_path: Repo-relative path of the edited file.
         repo_path: Repository root.
         policy: Coupling policy; None reads ``.bbu.toml``.
         top: Maximum detailed warnings.
+        exclude_paths: Repo-relative paths to suppress from warnings.
     """
     if top < 1:
         raise ValueError("top must be at least 1")
     policy = policy if policy is not None else resolve_coupling_policy(repo_path)
+    excluded = set(exclude_paths) if exclude_paths else set()
 
     snapshot = _load_or_build_cache(repo_path, policy)
     above = sorted(
         (
             item
             for item in snapshot.files.get(file_path, [])
-            if item.rate_to_partner >= policy.min_ratio
+            if item.file not in excluded
+            and item.rate_to_partner >= policy.min_ratio
             and item.shared_revisions >= policy.min_shared_revisions
         ),
         key=coupling_info_sort_key,

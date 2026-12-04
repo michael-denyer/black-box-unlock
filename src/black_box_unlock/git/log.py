@@ -6,6 +6,7 @@ re-parse timestamps. It also follows renames, so every path it returns is the
 file's name at the end of the history.
 """
 
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -18,11 +19,13 @@ Clock = Literal["author", "committer"]
 
 # \x01 marks the start of a commit record so we never collide with file content.
 _COMMIT_MARKER = "\x01"
+# \x1f separates optional DAG metadata (sha, parents) from the legacy tab fields.
+_DAG_SEPARATOR = "\x1f"
 # %x09 is a git-side tab — the field separator _parse_log_output splits on.
 # %aE applies .mailmap so one person with several emails counts once.
 _PRETTY_FORMATS: dict[Clock, str] = {
-    "author": f"{_COMMIT_MARKER}%aI%x09%aE%x09%s",
-    "committer": f"{_COMMIT_MARKER}%cI%x09%aE%x09%s",
+    "author": f"{_COMMIT_MARKER}%H{_DAG_SEPARATOR}%P{_DAG_SEPARATOR}%aI%x09%aE%x09%s",
+    "committer": f"{_COMMIT_MARKER}%H{_DAG_SEPARATOR}%P{_DAG_SEPARATOR}%cI%x09%aE%x09%s",
 }
 
 
@@ -95,6 +98,7 @@ def fetch_git_history(
         repo_path,
         [
             "log",
+            "--topo-order",
             f"--since={days} days ago",
             "--numstat",
             "--find-renames",
@@ -105,6 +109,159 @@ def fetch_git_history(
         tolerate_unborn=True,
     )
     return _parse_log_output(output, aliases)
+
+
+@dataclass
+class _RawFile:
+    path: str
+    previous_path: str | None
+    added_lines: int
+    deleted_lines: int
+
+
+@dataclass
+class _RawCommit:
+    sha: str
+    parents: tuple[str, ...]
+    timestamp: str
+    author_email: str
+    message: str
+    files: list[_RawFile] = field(default_factory=list)
+    renames: list[tuple[str, str]] = field(default_factory=list)
+
+
+def _parse_header(header: str) -> tuple[str, tuple[str, ...], str, str, str]:
+    if _DAG_SEPARATOR in header:
+        sha, parents_str, rest = header.split(_DAG_SEPARATOR, 2)
+        parents = tuple(parents_str.split())
+    else:
+        sha, parents, rest = "", (), header
+    timestamp, author_email, message = rest.split("\t", 2)
+    return sha, parents, timestamp, author_email, message
+
+
+def _parse_raw_commits(output: str) -> list[_RawCommit]:
+    raw_commits: list[_RawCommit] = []
+    current: _RawCommit | None = None
+    fields = iter(output.split("\0"))
+
+    for field_text in fields:
+        if field_text.startswith(_COMMIT_MARKER):
+            header, _, field_text = field_text[1:].partition("\n")
+            sha, parents, timestamp, author_email, message = _parse_header(header)
+            current = _RawCommit(
+                sha=sha,
+                parents=parents,
+                timestamp=timestamp,
+                author_email=author_email,
+                message=message,
+            )
+            raw_commits.append(current)
+        if not field_text.strip() or current is None:
+            continue
+        added, deleted, path = field_text.split("\t", 2)
+        previous_path = None
+        if not path:
+            previous_path, path = next(fields), next(fields)
+            current.renames.append((previous_path, path))
+        if added == "-" or deleted == "-":
+            continue  # binary file
+        current.files.append(
+            _RawFile(
+                path=path,
+                previous_path=previous_path,
+                added_lines=int(added),
+                deleted_lines=int(deleted),
+            )
+        )
+    return raw_commits
+
+
+def _after_renames(current_names: dict[str, str], renames: list[tuple[str, str]]) -> dict[str, str]:
+    """Return the rename map seen by a commit's parents after applying this commit's renames."""
+    if not renames:
+        return dict(current_names)
+    updated = dict(current_names)
+    targets = {old: updated.get(new, new) for old, new in renames}
+    for _, new in renames:
+        updated.pop(new, None)
+    updated.update(targets)
+    return updated
+
+
+def _resolve_dag_names(
+    raw_commits: list[_RawCommit], aliases: dict[str, str] | None
+) -> list[dict[str, str]]:
+    """Propagate renames across a DAG so parallel branches merged after a rename stay unified."""
+    n = len(raw_commits)
+    idx = {commit.sha: i for i, commit in enumerate(raw_commits) if commit.sha}
+    anc = [1 << i for i in range(n)]
+    has_child = [False] * n
+    for i in range(n - 1, -1, -1):
+        for parent_sha in raw_commits[i].parents:
+            parent_idx = idx.get(parent_sha)
+            if parent_idx is not None:
+                anc[i] |= anc[parent_idx]
+                has_child[parent_idx] = True
+
+    seed = dict(aliases or {})
+    names_at: list[dict[str, str] | None] = [
+        dict(seed) if not has_child[i] else None for i in range(n)
+    ]
+    for i in range(n):
+        names = names_at[i]
+        if names is None:
+            names = dict(seed)
+            names_at[i] = names
+        parent_names = _after_renames(names, raw_commits[i].renames)
+        for parent_sha in raw_commits[i].parents:
+            parent_idx = idx.get(parent_sha)
+            if parent_idx is None:
+                continue
+            existing = names_at[parent_idx]
+            if existing is None:
+                names_at[parent_idx] = dict(parent_names)
+            else:
+                for old, target in parent_names.items():
+                    existing.setdefault(old, target)
+
+    resolved: list[dict[str, str]] = [m if m is not None else {} for m in names_at]
+    # Reconcile renames across sibling branches merged into a common descendant:
+    # an edit to `old` on a parallel branch (neither ancestor nor descendant of the
+    # rename commit) belongs to the same file unless a closer rename already claimed it.
+    for r, commit in enumerate(raw_commits):
+        if not commit.renames:
+            continue
+        r_bit = 1 << r
+        for old, new in commit.renames:
+            final_target = resolved[r].get(new, new)
+            for c in range(n):
+                if c == r or (anc[c] & r_bit) or (anc[r] & (1 << c)):
+                    continue
+                if old not in resolved[c]:
+                    resolved[c][old] = final_target
+    return resolved
+
+
+def _materialize_commit(raw: _RawCommit, current_names: dict[str, str]) -> Commit:
+    commit = Commit(
+        timestamp=raw.timestamp,
+        author_email=raw.author_email,
+        message=raw.message,
+    )
+    for item in raw.files:
+        final_path = current_names.get(item.path, item.path)
+        names = dict.fromkeys(name for name in (item.previous_path, item.path) if name)
+        _add_file(
+            commit,
+            CommitFile(
+                path=final_path,
+                added_lines=item.added_lines,
+                deleted_lines=item.deleted_lines,
+                former_paths=[name for name in names if name != final_path],
+            ),
+        )
+    return commit
 
 
 def _parse_log_output(output: str, aliases: dict[str, str] | None = None) -> list[Commit]:
@@ -118,52 +275,30 @@ def _parse_log_output(output: str, aliases: dict[str, str] | None = None) -> lis
     history to the file's final name. It starts from ``aliases``, the renames
     newer than the history itself. A rename's effect starts at the commit
     below it, so the renames a commit records apply once it is fully parsed.
+    When commit/parent hashes are present and history includes merges, renames
+    propagate over the commit DAG so concurrent edits on merged branches stay
+    attached to the renamed file.
     """
+    raw_commits = _parse_raw_commits(output)
+    if not raw_commits:
+        return []
+
+    has_dag = all(commit.sha for commit in raw_commits) and any(
+        len(commit.parents) > 1 for commit in raw_commits
+    )
+    if has_dag:
+        names_per_commit = _resolve_dag_names(raw_commits, aliases)
+        return [
+            _materialize_commit(raw, names)
+            for raw, names in zip(raw_commits, names_per_commit, strict=True)
+        ]
+
     commits: list[Commit] = []
-    current: Commit | None = None
     current_names: dict[str, str] = dict(aliases or {})
-    pending_renames: list[tuple[str, str]] = []
-    fields = iter(output.split("\0"))
-
-    for field in fields:
-        if field.startswith(_COMMIT_MARKER):
-            _apply_renames(current_names, pending_renames)
-            header, _, field = field[1:].partition("\n")
-            timestamp, author_email, message = header.split("\t", 2)
-            current = Commit(timestamp=timestamp, author_email=author_email, message=message)
-            commits.append(current)
-        if not field.strip() or current is None:
-            continue
-        added, deleted, path = field.split("\t", 2)
-        previous_path = None
-        if not path:
-            previous_path, path = next(fields), next(fields)
-            pending_renames.append((previous_path, path))
-        if added == "-" or deleted == "-":
-            continue  # binary file
-        # Merge commits emit no numstat records and so yield files: [] by design.
-        final_path = current_names.get(path, path)
-        names = dict.fromkeys(name for name in (previous_path, path) if name)
-        _add_file(
-            current,
-            CommitFile(
-                path=final_path,
-                added_lines=int(added),
-                deleted_lines=int(deleted),
-                former_paths=[name for name in names if name != final_path],
-            ),
-        )
-
+    for raw in raw_commits:
+        commits.append(_materialize_commit(raw, current_names))
+        current_names = _after_renames(current_names, raw.renames)
     return commits
-
-
-def _apply_renames(current_names: dict[str, str], renames: list[tuple[str, str]]) -> None:
-    """Point each rename's old name at the file's final name; free the new name for older history."""
-    targets = {old: current_names.get(new, new) for old, new in renames}
-    for _, new in renames:
-        current_names.pop(new, None)
-    current_names.update(targets)
-    renames.clear()
 
 
 def _add_file(commit: Commit, file: CommitFile) -> None:

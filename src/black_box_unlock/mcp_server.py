@@ -18,13 +18,15 @@ from typing import ParamSpec, TypeVar
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import ValidationError
 
 from .analysis import build_provenance, run_analysis
-from .core.exceptions import BlackBoxUnlockError
+from .config import CONFIG_FILE_NAME
+from .core.exceptions import BlackBoxUnlockError, NotAGitRepoError
 from .core.models import AnalysisResult, FileForensics
 from .git.changes import ChangeMode, selector_for
 from .git.ownership import ownership_risk
-from .git.run import head_oid, relative_to_repo, run_git
+from .git.run import head_oid, relative_to_repo, resolve_repo_root, run_git
 from .git.xray import xray_file as _xray_file
 from .path_roles import PathRole
 from .review import ChangeReviewRequest
@@ -33,29 +35,62 @@ from .review import run_change_review as _run_change_review
 mcp = MCPServer("black-box-unlock")  # [1b] MCP server - forensic signals as agent tools
 
 _CACHE_SIZE = 8
-_cache: OrderedDict[tuple[str, str | None, int, bool, int], AnalysisResult] = OrderedDict()
+_cache: OrderedDict[tuple[str, str | None, int, tuple[int, int] | None, int], AnalysisResult] = (
+    OrderedDict()
+)
 
 
 def _hour_bucket() -> int:
     return int(time.time() // 3600)
 
 
+def _config_fingerprint(root: Path) -> tuple[int, int] | None:
+    """Return (mtime_ns, size) for .bbu.toml so config edits invalidate the cache."""
+    try:
+        stat = (root / CONFIG_FILE_NAME).stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _repo_root_or_resolved(repo_path: str) -> Path:
+    try:
+        return resolve_repo_root(Path(repo_path)).resolve()
+    except NotAGitRepoError:
+        return Path(repo_path).resolve()
+
+
+def _validate_positive(name: str, value: int) -> None:
+    if value < 1:
+        raise ToolError(f"{name} must be at least 1; got {value}")
+
+
+def _validate_unit_interval(name: str, value: float) -> None:
+    if not 0.0 <= value <= 1.0:
+        raise ToolError(f"{name} must be between 0.0 and 1.0; got {value}")
+
+
 def _analysis(repo_path: str, days: int, include_ci: bool = False) -> AnalysisResult:
     """Run (or reuse) an analysis for the repo's current HEAD.
 
-    The key holds the HEAD oid and the current hour, so a new commit or a
-    rolled ``--days`` window forces a re-run. X-Ray is off here: ``xray_file``
-    is the on-demand path.
+    The key holds the HEAD oid, .bbu.toml fingerprint, and current hour, so a
+    new commit, config edit, or rolled ``--days`` window forces a re-run.
+    Calls with ``include_ci=True`` always run fresh because remote CI runs
+    change independently of local HEAD. X-Ray is off here: ``xray_file`` is
+    the on-demand path.
     """
-    root = Path(repo_path).resolve()
+    _validate_positive("days", days)
+    root = resolve_repo_root(Path(repo_path)).resolve()
+    if include_ci:
+        return run_analysis(root, days=days, include_ci=True, xray_top=0)
     oid = head_oid(root)
-    key = (str(root), oid, days, include_ci, _hour_bucket())
+    key = (str(root), oid, days, _config_fingerprint(root), _hour_bucket())
     hit = _cache.get(key)
     if hit is not None:
         _cache.move_to_end(key)
         provenance = hit.provenance.model_copy(update={"cached": True})
         return hit.model_copy(update={"provenance": provenance})
-    result = run_analysis(root, days=days, include_ci=include_ci, xray_top=0)
+    result = run_analysis(root, days=days, include_ci=False, xray_top=0)
     _cache[key] = result
     while len(_cache) > _CACHE_SIZE:
         _cache.popitem(last=False)
@@ -67,13 +102,13 @@ _R = TypeVar("_R")
 
 
 def _tool(fn: Callable[_P, _R]) -> Callable[_P, _R]:
-    """Register fn as a tool, surfacing BlackBoxUnlockError as ToolError so the message reaches the client."""
+    """Register fn as a tool, surfacing domain and validation errors as ToolError."""
 
     @functools.wraps(fn)
     def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         try:
             return fn(*args, **kwargs)
-        except BlackBoxUnlockError as e:
+        except (BlackBoxUnlockError, ValidationError, ValueError) as e:
             raise ToolError(str(e)) from e
 
     return mcp.tool()(wrapper)
@@ -92,9 +127,19 @@ def _parse_roles(roles: list[str] | None) -> set[PathRole] | None:
     return {PathRole(name) for name in roles}
 
 
-def _file_dict(f: FileForensics) -> dict:
-    """Dump a file for a tool result; the MCP analysis never runs X-Ray, so say so."""
-    data = f.model_dump(mode="json", exclude={"functions", "xray_failed"})
+def _file_dict(f: FileForensics, *, include_coupling: bool = True) -> dict:
+    """Dump a file for a tool result; the MCP analysis never runs X-Ray, so say so.
+
+    List views such as ``get_hotspots`` and ``get_repo_overview`` omit the full
+    ``coupled_with`` list and include ``coupled_count`` instead so agents save
+    context tokens and fetch partner details on demand via ``get_coupled_files``.
+    """
+    exclude = {"functions", "xray_failed"}
+    if not include_coupling:
+        exclude.add("coupled_with")
+    data = f.model_dump(mode="json", exclude=exclude)
+    if not include_coupling:
+        data["coupled_count"] = len(f.coupled_with)
     data["xray_skipped"] = "not requested"
     return data
 
@@ -105,7 +150,7 @@ def _provenance(result: AnalysisResult) -> dict:
 
 def _in_tree(repo_path: str, rel: str) -> bool:
     """True when git tracks rel in the index or at HEAD; untracked and ignored files are not."""
-    root = Path(repo_path).resolve()
+    root = _repo_root_or_resolved(repo_path)
     try:
         run_git(root, ["ls-files", "--error-unmatch", "--", rel])
         return True
@@ -125,7 +170,7 @@ def _no_history(repo_path: str, rel: str, days: int) -> ToolError:
 
 
 def _find_file(repo_path: str, file_path: str, days: int, result: AnalysisResult) -> FileForensics:
-    rel = relative_to_repo(Path(repo_path), file_path)
+    rel = relative_to_repo(_repo_root_or_resolved(repo_path), file_path)
     for f in result.files:
         if f.path == rel:
             return f
@@ -155,13 +200,77 @@ def get_hotspots(
     Set roles (source, test, docs, config, migration, generated, other) to keep
     only files with those path roles; the filter runs before top_n.
     """
+    _validate_positive("days", days)
+    _validate_positive("top_n", top_n)
     wanted = _parse_roles(roles)
     result = _analysis(repo_path, days, include_ci)
     files = [f for f in result.files if wanted is None or f.path_role in wanted]
     return {
-        "hotspots": [_file_dict(f) for f in files[:top_n]],
+        "hotspots": [_file_dict(f, include_coupling=False) for f in files[:top_n]],
         "provenance": _provenance(result),
     }
+
+
+@_tool
+def get_repo_overview(
+    repo_path: str = ".",
+    days: int = 90,
+    top_n: int = 5,
+    include_ci: bool = False,
+    roles: list[str] | None = None,
+) -> dict:
+    """Compact repository forensic overview: top hotspots, top couplings, diffuse ownership, and summary.
+
+    Use this instead of dumping full JSON from ``bbu analyze-repo`` when
+    surveying a repository. By default, hotspots focus on ``source`` and
+    ``migration`` roles so test suites do not crowd out code hotspots; pass
+    ``roles`` explicitly to inspect other roles. Call ``get_coupled_files``,
+    ``get_file_forensics``, or ``xray_file`` to drill into a specific file.
+    """
+    _validate_positive("days", days)
+    _validate_positive("top_n", top_n)
+    parsed_roles = _parse_roles(roles)
+    wanted = parsed_roles if parsed_roles is not None else {PathRole.source, PathRole.migration}
+    result = _analysis(repo_path, days, include_ci)
+    ranked_files = [f for f in result.files if f.path_role in wanted]
+    if not ranked_files and roles is None:
+        ranked_files = result.files
+
+    couplings = sorted(
+        result.couplings,
+        key=lambda c: (
+            -c.ratio_lower_bound,
+            -c.co_change_count,
+            -c.coupling_ratio,
+            c.file_a,
+            c.file_b,
+        ),
+    )
+    diffuse = [
+        {
+            "path": f.path,
+            "path_role": f.path_role.value,
+            "author_count": f.author_count,
+            "main_author": f.main_author,
+            "main_author_share": f.main_author_share,
+            "commits": f.commits,
+        }
+        for f in result.files
+        if f.is_high_risk
+    ][:top_n]
+
+    overview: dict = {
+        "repo": result.repo,
+        "summary": result.summary.model_dump(mode="json"),
+        "hotspots": [_file_dict(f, include_coupling=False) for f in ranked_files[:top_n]],
+        "top_couplings": [c.model_dump(mode="json") for c in couplings[: top_n * 2]],
+        "diffuse_ownership": diffuse,
+        "ci_status": result.ci_status.model_dump(mode="json"),
+        "provenance": _provenance(result),
+    }
+    if include_ci:
+        overview["flaky_steps"] = [s.model_dump(mode="json") for s in result.flaky_steps]
+    return overview
 
 
 @_tool
@@ -234,8 +343,9 @@ def get_ownership(
       the share first. At or above 0.5 the file has an owner even with many
       authors. Below 0.5 with more than 3 authors it is diffuse, a
       coordination risk (``ownership_risk`` is ``diffuse``). ``shared`` means
-      more than 3 authors but one holds half or more. ``owned`` means 3 or
-      fewer authors. ``main_author_share`` is 0.0 when no human touched it.
+      more than 3 authors but one holds half or more. ``owned`` means 1 to 3
+      human authors. ``unowned`` means zero human authors (bot-only commits).
+      ``main_author_share`` is 0.0 when no human touched it.
     - ``last_active``: ISO time of the latest non-bot commit in the window.
       Use it to ask who to consult. A main author whose last commit is old may
       have left. The window bounds it, so a file untouched all window is
@@ -322,7 +432,10 @@ def xray_file(
     file_path may be repo-relative or absolute inside the repo. Always computed
     fresh from git, never cached; the result has a ``provenance`` object.
     """
-    root = Path(repo_path).resolve()
+    _validate_positive("days", days)
+    _validate_positive("revision_cap", revision_cap)
+    _validate_unit_interval("min_coupling", min_coupling)
+    root = resolve_repo_root(Path(repo_path)).resolve()
     rel = relative_to_repo(root, file_path)
     result = _xray_file(
         root,
@@ -331,8 +444,8 @@ def xray_file(
         rev_cap=revision_cap,
         min_coupling=min_coupling,
     )
-    if result.revisions_analyzed == 0 and (result.skipped is None or not _in_tree(repo_path, rel)):
-        raise _no_history(repo_path, rel, days)
+    if result.revisions_analyzed == 0 and (result.skipped is None or not _in_tree(str(root), rel)):
+        raise _no_history(str(root), rel, days)
     provenance = build_provenance(root, days, False, oid=head_oid(root))
     return {**result.model_dump(mode="json"), "provenance": provenance.model_dump(mode="json")}
 

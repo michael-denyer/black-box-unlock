@@ -102,13 +102,21 @@ class TestHeaderName:
     def test_empty_header_is_none(self):
         assert _header_name("") is None
 
+    def test_extracts_ruby_singleton_method_names(self):
+        assert _header_name("def self.create(x)") == "self.create"
+        assert _header_name("def self.delete(y)") == "self.delete"
+        assert _header_name("def valid?") == "valid?"
+
 
 class TestAttributesContent:
-    def test_maps_python_and_go(self):
+    def test_maps_python_go_and_javascript(self):
         content = _attributes_content()
         assert "*.py diff=python" in content
         assert "*.go diff=golang" in content
+        assert "*.js diff=javascript" in content
+        assert "*.ts diff=javascript" in content
         assert DIFF_DRIVERS[".py"] == "python"
+        assert DIFF_DRIVERS[".ts"] == "javascript"
 
 
 class TestFunctionCouplingPairs:

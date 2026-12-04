@@ -175,7 +175,7 @@ class TestOwnershipRisk:
         [
             (3, 0.34, OwnershipRisk.owned),
             (1, 1.0, OwnershipRisk.owned),
-            (0, 0.0, OwnershipRisk.owned),
+            (0, 0.0, OwnershipRisk.unowned),
             (4, 0.9, OwnershipRisk.shared),
             (4, 0.5, OwnershipRisk.shared),
             (4, 0.49, OwnershipRisk.diffuse),

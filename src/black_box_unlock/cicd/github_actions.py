@@ -13,6 +13,7 @@ from .models import CIAnalysis, WorkflowJob, WorkflowRun
 
 GH_TIMEOUT_SECONDS = 60
 MAX_PAGES = 10
+MAX_BASELINE_JOB_FETCHES = 50
 
 
 def _gh_api_pages(
@@ -241,6 +242,7 @@ def collect_ci_signals(
     file_failures: Counter[str] = Counter()
     failed_runs: list[FailedWorkflowRun] = []
     flaky_observations: list[FlakyStepStats] = []
+    flaky_workflows: set[str] = set()
     errors: list[str] = []
     if truncated:
         errors.append(f"run list truncated at {MAX_PAGES * limit} runs; older runs not examined")
@@ -265,6 +267,25 @@ def collect_ci_signals(
                 )
             )
         if run.run_attempt > 1:
+            try:
+                jobs = fetch_jobs_for_run(run.run_id, repo_path=repo_path)
+            except Exception as error:
+                errors.append(_error_message(f"jobs for run {run.run_id}", error))
+            else:
+                observed = observe_steps(jobs)
+                flaky_observations.extend(observed)
+                if any(step.flaky_runs for step in observed):
+                    flaky_workflows.add(run.workflow_name)
+
+    if flaky_workflows:
+        baseline_runs = [
+            run
+            for run in runs
+            if run.run_attempt == 1
+            and run.workflow_name in flaky_workflows
+            and run.conclusion in ("success", "failure", "timed_out")
+        ][:MAX_BASELINE_JOB_FETCHES]
+        for run in baseline_runs:
             try:
                 jobs = fetch_jobs_for_run(run.run_id, repo_path=repo_path)
             except Exception as error:

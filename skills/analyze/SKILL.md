@@ -21,8 +21,10 @@ Run a forensic analysis of this repository using the bbu CLI:
 3. Recommend which 2 or 3 files deserve refactoring or extra review first, and
    why. Ground every recommendation in the numbers you just reported.
 
-If the `black-box-unlock` MCP server is connected, `get_hotspots`,
-`get_coupled_files`, `get_ownership`, and `get_flaky_steps` return this
-evidence without parsing JSON. Pass `days=90` to the first three; their
-default window is 30 days, and `get_flaky_steps` always uses 30. Every result
-carries `provenance` naming the HEAD it read.
+If the `black-box-unlock` MCP server is connected, prefer calling
+`get_repo_overview` with `days=90` (and `include_ci=True` when GitHub Actions
+data is wanted) to retrieve top hotspots, top coupled pairs, diffuse ownership,
+and summary counts in one compact response without parsing full CLI JSON. Use
+`get_hotspots`, `get_coupled_files`, `get_ownership`, `xray_file`, and
+`get_flaky_steps` to drill into individual files. Every result carries
+`provenance` naming the HEAD it read.

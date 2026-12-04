@@ -31,6 +31,7 @@ DATA_EXTENSIONS = frozenset(
     }
 )
 GENERATED_SUFFIXES = (".min.js", ".min.css")
+GENERATED_NAMES = frozenset({"pnpm-lock.yaml", "package-lock.json", "go.sum"})
 
 _GENERATED_MARKER = re.compile(
     r"^\s*(?:#|//|/\*+|\*|<!--|;|--)\s*"
@@ -44,7 +45,7 @@ _GENERATED_MARKER = re.compile(
 def _is_data_or_generated(file_path: Path) -> bool:
     """True for serialized-data, lockfile, asset, or minified/generated files."""
     name = file_path.name.lower()
-    if name.endswith(GENERATED_SUFFIXES):
+    if name in GENERATED_NAMES or name.endswith(GENERATED_SUFFIXES):
         return True
     return file_path.suffix.lower() in DATA_EXTENSIONS
 
@@ -79,11 +80,41 @@ def _ipynb_code_complexity(text: str, tab_size: int = TAB_SIZE) -> float:
     return total
 
 
+def _infer_indent_unit(lines: list[str], tab_size: int) -> int:
+    """Infer 2-space vs 4-space indentation when using the default tab_size.
+
+    Tabs always count as one level via ``tab_size``. For space-indented files,
+    count positive line-to-line indent jumps of 2 vs 4 spaces so 2-space
+    languages (TypeScript, JavaScript, Ruby, YAML, HTML/CSS) are scored on the
+    same logical-nesting scale as 4-space code without being skewed by stray
+    1-space continuation or JSDoc alignment lines.
+    """
+    if tab_size != TAB_SIZE:
+        return tab_size
+    if any(line.startswith("\t") for line in lines if line.strip()):
+        return tab_size
+    deltas_2 = 0
+    deltas_4 = 0
+    prev = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        curr = len(line) - len(line.lstrip(" "))
+        delta = curr - prev
+        if delta == 2:
+            deltas_2 += 1
+        elif delta == 4:
+            deltas_4 += 1
+        prev = curr
+    return 2 if deltas_2 > deltas_4 else tab_size
+
+
 def indentation_complexity_lines(lines: Iterable[str], tab_size: int = TAB_SIZE) -> float:
     """Sum of logical indentation levels across non-blank lines.
 
     Cheap, language-agnostic complexity proxy: deeply nested code
-    accumulates indentation.
+    accumulates indentation. Automatically detects 2-space vs 4-space
+    indentation when ``tab_size`` is left at its default.
 
     Args:
         lines: Source lines to measure (without trailing newlines).
@@ -92,12 +123,14 @@ def indentation_complexity_lines(lines: Iterable[str], tab_size: int = TAB_SIZE)
     Returns:
         Sum of indentation levels across all non-blank lines.
     """
+    materialized = list(lines)
+    unit = _infer_indent_unit(materialized, tab_size)
     total = 0
-    for line in lines:
+    for line in materialized:
         if not line.strip():
             continue
-        expanded = line.expandtabs(tab_size)
-        total += (len(expanded) - len(expanded.lstrip(" "))) // tab_size
+        expanded = line.expandtabs(unit)
+        total += (len(expanded) - len(expanded.lstrip(" "))) // unit
     return float(total)
 
 
@@ -119,7 +152,7 @@ def indentation_complexity(file_path: Path, tab_size: int = TAB_SIZE) -> float:
         Sum of indentation levels across all non-blank lines (or code cells
         for notebooks).
     """
-    if _is_data_or_generated(file_path):
+    if _is_data_or_generated(file_path) or file_path.is_symlink():
         return 0.0
 
     try:

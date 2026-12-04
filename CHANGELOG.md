@@ -9,14 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- MCP `ToolAnnotations` (`readOnlyHint=True`, `destructiveHint=False`,
+  `idempotentHint=True`, accurate per-tool `openWorldHint`), package
+  `serverInfo.version`, and `outputSchema` / `structuredContent` across all
+  `bbu-mcp` tools.
+- New local-only `doctor` MCP tool sharing `diagnose_repo` with `bbu doctor`,
+  exposing `config_path`, `default_profile`, `coupling`, `profiles`,
+  `profile_details`, `path_role_rules`, and `hook_log`.
+- Kind-filtered CLI gating via `bbu review-change --fail-on` (exits `3` when
+  matching actions fire, evaluated before `max_actions` truncation, avoiding
+  collision with Click/Typer exit `2` and runtime exit `1`).
+- Advisory `PreToolUse` `Bash` hook (`bbu review-change-hook`, wired in
+  `hooks/hooks.json`) for offline change review before `git commit` and
+  `gh pr create`, with opt-in `--block-on` blocking.
 - Supporting commit SHAs (`recent_shared_commits`, up to 3 most-recent shared
-  commits) on `TemporalCoupling`, `CouplingInfo`, and `review_change`'s
-  `CouplingEvidence`, populated directly from git log `%H` with zero extra git
-  invocations so agents can verify *why* two files co-change via `git show`.
+  commits) on `TemporalCoupling`, `CouplingInfo`, `review_change`'s
+  `CouplingEvidence`, and short SHAs in `coupling-guard` warnings.
 - `Commit.sha` populated by `fetch_git_history` (defaults to `""` for synthetic
   or legacy fixtures).
 - `TestGapEvidence.related_test_paths` listing concrete untouched test files
-  linked to uncovered changed source files.
+  linked to uncovered changed source files, and `NoChanges.warnings` for
+  shallow-clone visibility.
 
 ### Changed
 
@@ -25,6 +38,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changed source files that have concrete untouched related tests (via
   historical test coupling or directory-aligned repository test naming), while
   avoiding false positives on source files with no dedicated test file.
+- `bbu doctor` now exits `1` when `ok` is `False`, and `resolve_repo_root`
+  validates `.git` worktree pointer files so broken worktrees report cleanly
+  instead of crashing MCP tools.
+- CLI error output now writes to `stderr` (`Console(stderr=True)`,
+  `markup=False`) so `stdout` stays pure JSON/HTML, and Loguru uses
+  `colorize=None` to respect non-TTY pipes and `NO_COLOR`.
+- `bbu-mcp` protects `_cache` with a lock for concurrent tool calls,
+  invalidates caches on `git fetch --unshallow` and `.mailmap` edits, surfaces
+  `ci_status` on `get_hotspots` and `get_file_forensics`, skips unused `gh`
+  calls in `get_coupled_files`/`get_ownership`, and allows
+  `review_change(base_ref=...)` to select `base` mode while rejecting
+  conflicting `mode` + `base_ref`.
+- Bumped coupling-guard `CACHE_VERSION` to `6` (rebuilding caches with
+  `recent_shared_commits` and `shallow_clone`), added a 10s cold-cache git
+  timeout, and fixed `coupling-guard-hook` handling of `NotebookEdit`,
+  `tool_input: null`, relative `file_path` with subdirectory `cwd`, staged
+  `git mv` renames, and silent non-repo edits.
+- Fixed `review_change` coupling orientation when both sides changed
+  (independent of alphabetical directory order), honored `[profiles.default]`
+  without `default_profile`, classified `.mcp.json` as `config`, and synced
+  `skills/*` and `agents/git-forensics.md` with live MCP output keys.
 
 ## [2.2.0] - 2026-12-04
 

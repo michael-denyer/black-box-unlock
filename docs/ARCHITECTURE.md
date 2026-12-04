@@ -9,15 +9,17 @@ change-review decision, and an ambient coupling-guard hook for Claude Code.
 
 ```text
 src/black_box_unlock/
-├── cli.py                  # Typer CLI: bbu analyze-repo / version
+├── cli.py                  # Typer CLI: analyze-repo, review-change, doctor, xray, hooks
 ├── complexity.py           # Indentation-depth complexity proxy
+├── doctor.py               # Shared local health, config/profile, and hook diagnostics
 ├── analysis.py             # Pipeline: fetch -> parse -> join -> AnalysisResult
-├── mcp_server.py           # MCP server: cached signals + fresh review
+├── mcp_server.py           # MCP server: 10 annotated read-only tools + thread-safe cache
 ├── review/
 │   ├── models.py           # Request, parameters, evidence, action, and result models
 │   ├── resolve.py          # .bbu.toml table, then profile, then request
-│   ├── evidence.py         # File, coupling, and CI evidence for the selected paths
+│   ├── evidence.py         # File, coupling, test-link, and CI evidence for selected paths
 │   ├── rules.py            # The action rules, in order, and project_change_review
+│   ├── hook.py             # PreToolUse Bash adapter for offline commit/PR review
 │   └── run.py              # Collect the change, analyze it afresh, review it
 ├── config.py               # .bbu.toml parsing
 ├── path_roles.py           # Project and built-in path-role classifier (sets FileForensics.path_role)

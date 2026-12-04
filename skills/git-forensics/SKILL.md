@@ -12,7 +12,7 @@ Always get your data from the bbu tool. Never hand-roll git statistics:
   `--working-tree`; add `--profile NAME` for project policy
 - MCP tools (when the black-box-unlock server is connected): get_repo_overview,
   get_hotspots, get_file_forensics, get_coupled_files, get_ownership,
-  get_ci_failures, get_flaky_steps, xray_file, review_change.
+  get_ci_failures, get_flaky_steps, xray_file, review_change, doctor.
 
 Interpretation rules:
 

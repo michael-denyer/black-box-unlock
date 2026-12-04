@@ -14,14 +14,20 @@ Review the change that is about to ship:
    - For index-only review, run `bbu review-change --staged`.
    - For unstaged and untracked work only, run `bbu review-change
      --working-tree`.
-   - Use `--profile NAME` when `.bbu.toml` defines a profile for this review.
+   - Use `--profile NAME` when `.bbu.toml` defines a profile for this review
+     (call the `doctor` MCP tool or `bbu doctor` to discover profiles and
+     default settings).
    - Use `--include-ci` only when failed GitHub workflow evidence is useful.
-2. Report the returned `actions` in order. Preserve the exact paths, raw
-   revision counts, directional coupling rate, `rate_lower_bound` (the 95%
-   lower bound of the edited file's directional rate), and any
-   `recent_shared_commits` SHAs (inspect with `git show <sha>` when deciding
-   whether a coupled partner needs the same edit) or `related_test_paths` on
-   `add_or_update_tests`.
+   - For CI or script gates, pass `--fail-on actionable` (or specific action
+     kinds) to exit `3` when matching actions fire without colliding with
+     usage errors (exit `2`) or runtime/config errors (exit `1`).
+2. When `kind` is `"no_changes"`, report that no paths matched the selector and
+   repeat any `warnings`. Otherwise report the returned `actions` in order.
+   Preserve the exact paths, raw revision counts, directional coupling rate,
+   `rate_lower_bound` (the 95% lower bound of the edited file's directional
+   rate), and any `recent_shared_commits` SHAs (inspect with `git show <sha>`
+   when deciding whether a coupled partner needs the same edit) or
+   `related_test_paths` on `add_or_update_tests`.
 3. Treat an empty action list as a valid clean result. Do not invent extra
    recommendations or turn the evidence into a composite risk score. If
    `omitted_actions` is non-zero, say how many candidates the cap dropped.

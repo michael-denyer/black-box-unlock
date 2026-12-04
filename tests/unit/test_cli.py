@@ -552,7 +552,11 @@ class TestCouplingGuardHookCommand:
         assert result.exit_code == 0
         assert json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
         mock_warnings.assert_called_once_with(
-            "src/a.py", repo.resolve(), exclude_paths=frozenset({"src/a.py"})
+            "src/a.py",
+            repo.resolve(),
+            exclude_paths=frozenset({"src/a.py"}),
+            display_path="src/a.py",
+            timeout=10.0,
         )
 
     def test_subdirectory_resolves_the_repository_root(self, tmp_path):
@@ -844,3 +848,152 @@ class TestReviewChangeFailOnAndStreams:
         )
         assert proc.returncode == 0
         assert "\x1b" not in proc.stderr
+
+
+class TestWave3Hooks:
+    def test_coupling_guard_hook_handles_notebook_edit_null_input_and_relative_cwd(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "sub").mkdir()
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.email", "dev@example.com")
+        _git(repo, "config", "user.name", "Dev")
+        for i in ("1", "2"):
+            (repo / "a.py").write_text(f"root = {i}\n")
+            (repo / "root_partner.py").write_text(f"rp = {i}\n")
+            _git(repo, "add", "a.py", "root_partner.py")
+            _git(repo, "commit", "-m", f"root {i}")
+            (repo / "sub" / "a.py").write_text(f"sub = {i}\n")
+            (repo / "sub" / "sub_partner.py").write_text(f"sp = {i}\n")
+            _git(repo, "add", "sub/a.py", "sub/sub_partner.py")
+            _git(repo, "commit", "-m", f"sub {i}")
+            (repo / "nb.ipynb").write_text(f'{{"cells": [{i}]}}\n')
+            (repo / "pipe.py").write_text(f"p = {i}\n")
+            _git(repo, "add", "nb.ipynb", "pipe.py")
+            _git(repo, "commit", "-m", f"nb {i}")
+
+        nb = runner.invoke(
+            app,
+            ["coupling-guard-hook", "--repo", str(repo)],
+            input=json.dumps(
+                {
+                    "tool_name": "NotebookEdit",
+                    "cwd": str(repo),
+                    "tool_input": {"notebook_path": str(repo / "nb.ipynb")},
+                }
+            ),
+        )
+        assert nb.exit_code == 0
+        assert "pipe.py" in nb.stdout
+
+        null_input = runner.invoke(
+            app,
+            ["coupling-guard-hook", "--repo", str(repo)],
+            input=json.dumps({"tool_name": "Edit", "tool_input": None}),
+        )
+        assert null_input.exit_code == 0
+        assert null_input.stdout == ""
+        assert not (repo / ".git" / "bbu" / "hook.log").exists()
+
+        rel = runner.invoke(
+            app,
+            ["coupling-guard-hook", "--repo", str(repo)],
+            input=json.dumps({"cwd": str(repo / "sub"), "tool_input": {"file_path": "a.py"}}),
+        )
+        assert rel.exit_code == 0
+        assert "sub/sub_partner.py" in rel.stdout
+        assert "root_partner.py" not in rel.stdout
+
+    def test_coupling_guard_hook_handles_staged_renames_and_silent_non_repo_edits(self, tmp_path):
+        repo = _coupled_repo(tmp_path / "repo")
+        _git(repo, "mv", "b.py", "b_renamed.py")
+        (repo / "a.py").write_text("a = 99\n")
+
+        # Partner renamed away: do not warn about deleted old path b.py
+        partner_renamed = runner.invoke(
+            app,
+            ["coupling-guard-hook", "--repo", str(repo)],
+            input=json.dumps({"tool_input": {"file_path": str(repo / "a.py")}}),
+        )
+        assert partner_renamed.exit_code == 0
+        assert partner_renamed.stdout == ""
+
+        # Edited file itself renamed: still resolves historical coupling partners
+        repo2 = _coupled_repo(tmp_path / "repo2")
+        _git(repo2, "mv", "a.py", "a_renamed.py")
+        (repo2 / "a_renamed.py").write_text("a = 99\n")
+        edited_renamed = runner.invoke(
+            app,
+            ["coupling-guard-hook", "--repo", str(repo2)],
+            input=json.dumps({"tool_input": {"file_path": str(repo2 / "a_renamed.py")}}),
+        )
+        assert edited_renamed.exit_code == 0
+        assert "a_renamed.py" in edited_renamed.stdout
+        assert "b.py" in edited_renamed.stdout
+
+        # Non-git directory edit: completely silent on stdout and stderr
+        ws = tmp_path / "plain_dir"
+        ws.mkdir()
+        note = ws / "note.md"
+        note.write_text("hi\n")
+        non_repo = runner.invoke(
+            app,
+            ["coupling-guard-hook", "--repo", str(ws)],
+            input=json.dumps({"cwd": str(ws), "tool_input": {"file_path": str(note)}}),
+        )
+        assert non_repo.exit_code == 0
+        assert non_repo.stdout == ""
+        assert non_repo.stderr == ""
+
+    def test_review_change_hook_fast_paths_non_commit_and_reviews_commit_and_pr(self, tmp_path):
+        repo = _coupled_repo(tmp_path / "repo")
+        (repo / ".bbu.toml").write_text(
+            'default_profile = "release"\n[profiles.release]\ninclude_ci = true\n'
+        )
+        (repo / "a.py").write_text("a = 99\n")
+
+        # 1) Non-commit command fast-paths with empty output
+        noop = runner.invoke(
+            app,
+            ["review-change-hook", "--repo", str(repo)],
+            input=json.dumps({"tool_input": {"command": "pytest -q"}}),
+        )
+        assert noop.exit_code == 0
+        assert noop.stdout == ""
+
+        # 2) Inline `git add && git commit` reviews working tree offline (despite include_ci=true)
+        advisory = runner.invoke(
+            app,
+            ["review-change-hook", "--repo", str(repo)],
+            input=json.dumps({"tool_input": {"command": "git add a.py && git commit -m 'wip'"}}),
+        )
+        assert advisory.exit_code == 0
+        payload = json.loads(advisory.stdout)["hookSpecificOutput"]
+        assert payload["hookEventName"] == "PreToolUse"
+        assert "b.py" in payload["additionalContext"]
+
+        # 3) Opt-in --block-on exits 2 with plain text on stderr (Claude Code PreToolUse protocol)
+        blocked = runner.invoke(
+            app,
+            ["review-change-hook", "--repo", str(repo), "--block-on", "actionable"],
+            input=json.dumps({"tool_input": {"command": "git commit -am 'wip'"}}),
+        )
+        assert blocked.exit_code == 2
+        assert blocked.stdout == ""
+        assert "b.py" in blocked.stderr
+
+        # 4) PR review auto-resolves local `main` and ignores untracked scratch files
+        _git(repo, "checkout", "--", "a.py")
+        _git(repo, "checkout", "-b", "feat")
+        (repo / "README.md").write_text("# docs\n")
+        _git(repo, "add", "README.md")
+        _git(repo, "commit", "-m", "docs: add readme")
+        (repo / "scratch_debug.py").write_text("print(1)\n")
+
+        pr_clean = runner.invoke(
+            app,
+            ["review-change-hook", "--repo", str(repo)],
+            input=json.dumps({"tool_input": {"command": "gh pr create --fill"}}),
+        )
+        assert pr_clean.exit_code == 0
+        assert pr_clean.stdout == ""

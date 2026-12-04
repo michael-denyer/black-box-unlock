@@ -29,6 +29,7 @@ class BaseChange(BaseModel):
 
     kind: Literal["base"] = "base"
     base_ref: str = Field(default="origin/main", min_length=1)
+    include_untracked: bool = True
 
 
 class StagedChange(BaseModel):
@@ -239,7 +240,8 @@ def collect_change_set(repo_path: Path, selector: ChangeSelector) -> ChangeSet:
                 ["diff", "--name-status", "-z", "--find-renames", merge_base_oid],
             )
         )
-        paths = _deduplicate([*tracked, *_untracked_paths(repo_path)])
+        untracked = _untracked_paths(repo_path) if selector.include_untracked else []
+        paths = _deduplicate([*tracked, *untracked])
         provenance = BaseProvenance(
             head_oid=oid,
             requested_base=selector.base_ref,

@@ -25,6 +25,7 @@ from black_box_unlock.git import xray as xray_mod
 from black_box_unlock.git.changes import ChangeMode, ChangeSelector, selector_for
 from black_box_unlock.git.run import is_shallow, relative_to_repo, repo_toplevel, resolve_repo_root
 from black_box_unlock.review import ChangeReview, ChangeReviewRequest, run_change_review
+from black_box_unlock.review.hook import detect_bash_trigger, evaluate_review_hook
 from black_box_unlock.visualization.html import generate_html_report
 
 REVIEW_ACTIONS_EXIT_CODE = 3
@@ -179,14 +180,14 @@ def analyze_repo(  # [1a.1] Main analysis command
             print(generate_html_report(result))
 
 
-def _print_hook_context(warnings: list[str]) -> None:
-    """Print Claude Code PostToolUse context for warnings; print nothing when there are none."""
+def _print_hook_context(warnings: list[str], *, event_name: str = "PostToolUse") -> None:
+    """Print Claude Code hook context for warnings; print nothing when there are none."""
     if warnings:
         print(
             json.dumps(
                 {
                     "hookSpecificOutput": {
-                        "hookEventName": "PostToolUse",
+                        "hookEventName": event_name,
                         "additionalContext": " ".join(warnings),
                     }
                 }
@@ -279,23 +280,80 @@ def coupling_guard_hook(
     repo_root: Path | None = None
     try:
         payload = json.loads(sys.stdin.read())
-        raw_path = payload.get("tool_input", {}).get("file_path")
+        tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
+        if not isinstance(tool_input, dict):
+            return
+        raw_path = tool_input.get("file_path") or tool_input.get("notebook_path")
         if not isinstance(raw_path, str) or not raw_path:
             return
-        repo_root = _hook_repo_root(raw_path, repo, payload.get("cwd"))
-        rel_path = relative_to_repo(repo_root, raw_path)
-        warnings = guard.coupling_warnings(
-            rel_path,
-            repo_root,
-            exclude_paths=guard.modified_paths(repo_root),
+        payload_cwd = payload.get("cwd")
+        candidate_path = (
+            str(Path(payload_cwd) / raw_path)
+            if isinstance(payload_cwd, str) and payload_cwd and not Path(raw_path).is_absolute()
+            else raw_path
         )
-    except RepositoryPathError:
+        repo_root = _hook_repo_root(candidate_path, repo, payload_cwd)
+        rel_path = relative_to_repo(repo_root, candidate_path)
+        excluded = guard.modified_paths(repo_root)
+        lookup_path = guard.staged_rename_sources(repo_root).get(rel_path, rel_path)
+        warnings = guard.coupling_warnings(
+            lookup_path,
+            repo_root,
+            exclude_paths=excluded,
+            display_path=rel_path,
+            timeout=guard.HOOK_GIT_TIMEOUT_SECONDS,
+        )
+    except (RepositoryPathError, NotAGitRepoError):
         return
     except Exception as error:
         logger.warning("coupling guard hook skipped: {}", error)
         guard.record_hook_failure(repo_root or repo, error)
         return
     _print_hook_context(warnings)
+
+
+@app.command("review-change-hook", hidden=True)
+def review_change_hook(
+    repo: Path = typer.Option(Path("."), "--repo", help="Repository root"),
+    block_on: list[str] | None = typer.Option(
+        None,
+        "--block-on",
+        help=(
+            "Block (exit 2 with stderr summary) when any listed action kind fires "
+            "(check_coupled_paths, add_or_update_tests, inspect_ci_failures, "
+            "focus_review, or 'actionable'); advisory exit 0 when omitted"
+        ),
+    ),
+) -> None:
+    """Parse a Claude PreToolUse Bash payload and surface offline review actions before commit/PR."""
+    block_kinds = _parse_fail_on(block_on)
+    repo_root: Path | None = None
+    try:
+        payload = json.loads(sys.stdin.read())
+        tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
+        if not isinstance(tool_input, dict):
+            return
+        command = tool_input.get("command")
+        if not isinstance(command, str) or detect_bash_trigger(command) is None:
+            return
+        payload_cwd = payload.get("cwd")
+        if repo == Path(".") and isinstance(payload_cwd, str) and payload_cwd:
+            repo_root = resolve_repo_root(Path(payload_cwd))
+        else:
+            repo_root = resolve_repo_root(repo)
+        outcome = evaluate_review_hook(repo_root, command)
+    except (RepositoryPathError, NotAGitRepoError):
+        return
+    except Exception as error:
+        logger.warning("review change hook skipped: {}", error)
+        guard.record_hook_failure(repo_root or repo, error)
+        return
+    if outcome is None:
+        return
+    if block_kinds and (block_kinds & set(outcome.triggered_kinds)):
+        err_console.print(outcome.summary, markup=False, highlight=False)
+        raise typer.Exit(code=2)
+    _print_hook_context([outcome.summary], event_name="PreToolUse")
 
 
 @app.command("review-change")

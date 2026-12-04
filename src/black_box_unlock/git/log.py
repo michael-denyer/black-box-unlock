@@ -70,6 +70,7 @@ def fetch_git_history(
     *,
     clock: Clock = "author",
     aliases: dict[str, str] | None = None,
+    timeout: float | None = None,
 ) -> list[Commit]:
     """Fetch commit history with per-file line stats as typed Commit models.
 
@@ -108,6 +109,7 @@ def fetch_git_history(
             *([rev] if rev is not None else []),
         ],
         tolerate_unborn=True,
+        timeout=timeout,
     )
     return _parse_log_output(output, aliases)
 

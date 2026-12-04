@@ -88,12 +88,7 @@ class BaseProvenance(BaseModel):
     requested_base: str
     resolved_base_oid: str
     merge_base_oid: str
-    layers: tuple[
-        Literal["committed"],
-        Literal["staged"],
-        Literal["unstaged"],
-        Literal["untracked"],
-    ] = (
+    layers: tuple[Literal["committed", "staged", "unstaged", "untracked"], ...] = (
         "committed",
         "staged",
         "unstaged",
@@ -247,6 +242,11 @@ def collect_change_set(repo_path: Path, selector: ChangeSelector) -> ChangeSet:
             requested_base=selector.base_ref,
             resolved_base_oid=base_oid,
             merge_base_oid=merge_base_oid,
+            layers=(
+                ("committed", "staged", "unstaged", "untracked")
+                if selector.include_untracked
+                else ("committed", "staged", "unstaged")
+            ),
             analysed_at=analysed_at,
         )
     elif isinstance(selector, StagedChange):

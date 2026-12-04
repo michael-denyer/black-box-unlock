@@ -53,25 +53,17 @@ _TEST_SUBDIR_PREFIXES = frozenset(
 _GENERIC_SOURCE_STEMS = frozenset({"__init__", "__main__", "index", "init", "lib", "mod"})
 
 
-def empty_forensics(path: str, path_role_rules: tuple[PathRoleRule, ...]) -> FileForensics:
-    return FileForensics(
-        path=path,
-        path_role=classify_path_role(path, path_role_rules).role,
-        commits=0,
-        lines_changed=0,
-        authors=[],
-        coupled_with=[],
-    )
-
-
 def file_evidence(
     path: str,
-    forensics: FileForensics,
+    forensics: FileForensics | None,
     path_role_rules: tuple[PathRoleRule, ...],
 ) -> FileEvidence:
+    role = classify_path_role(path, path_role_rules)
+    if forensics is None:
+        return FileEvidence(path=path, role=role)
     return FileEvidence(
         path=path,
-        role=classify_path_role(path, path_role_rules),
+        role=role,
         commits=forensics.commits,
         complexity=forensics.complexity,
         bugfix_commits=forensics.bugfix_commits,

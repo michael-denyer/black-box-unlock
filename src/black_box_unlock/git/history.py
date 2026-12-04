@@ -35,6 +35,7 @@ def load_history_window(
     rev: str | None = None,
     aliases: dict[str, str] | None = None,
     ensure_paths: frozenset[str] = frozenset(),
+    timeout: float | None = None,
 ) -> HistoryWindow:
     """Fetch the window ending at rev (HEAD when None) and drop bulk commits.
 
@@ -49,7 +50,11 @@ def load_history_window(
         GitToolNotFoundError: If the git binary is not installed.
     """
     aliases = aliases or {}
-    full_history = fetch_git_history(repo_path, days, rev, aliases=aliases)
+    full_history = (
+        fetch_git_history(repo_path, days, rev, aliases=aliases)
+        if timeout is None
+        else fetch_git_history(repo_path, days, rev, aliases=aliases, timeout=timeout)
+    )
     renamed_from = _former_paths_by_path(full_history)
     commits, ignored = exclude_bulk(full_history, policy.max_changeset_size)
     live_paths = (

@@ -15,9 +15,10 @@ from tests.factories import make_commit
 
 def _cache_payload(files: dict | None = None) -> dict:
     return {
-        "version": 5,
+        "version": 6,
         "generated_at": "2026-06-12T10:00:00Z",
         "head_oid": None,
+        "shallow_clone": False,
         "max_changeset_size": 50,
         "require_live_partner": True,
         "files": files
@@ -220,6 +221,7 @@ class TestCouplingWarnings:
             "version",
             "generated_at",
             "head_oid",
+            "shallow_clone",
             "max_changeset_size",
             "require_live_partner",
             "files",
@@ -246,7 +248,7 @@ class TestCouplingWarnings:
 
         mock_history.assert_called_once_with(tmp_path, 90, None, aliases={})
         rebuilt = json.loads(_cache_file(tmp_path).read_text())
-        assert rebuilt["version"] == 5
+        assert rebuilt["version"] == 6
         assert rebuilt["files"] == {}
 
     @patch("black_box_unlock.git.history.fetch_git_history")
@@ -378,3 +380,60 @@ class TestLastHookFailure:
 
         assert last_hook_failure(tmp_path / "absent.log") is None
         assert last_hook_failure(empty) is None
+
+
+class TestWave3GuardHardening:
+    def test_v5_cache_is_rebuilt_with_recent_shared_commits_and_short_shas(self, tmp_path):
+        _commit_coupled_pair(tmp_path)
+        head = subprocess.run(
+            ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        v5_payload = _cache_payload()
+        v5_payload["version"] = 5
+        v5_payload["head_oid"] = head
+        v5_payload["files"] = {
+            "a.py": [
+                {
+                    "file": "b.py",
+                    "ratio": 1.0,
+                    "shared_revisions": 2,
+                    "file_revisions": 2,
+                    "coupled_file_revisions": 2,
+                    "rate_lower_bound": 0.34,
+                }
+            ]
+        }
+        _write_cache(tmp_path, v5_payload)
+
+        warnings = coupling_warnings("a.py", tmp_path)
+
+        assert warnings
+        assert f"recent: {head[:7]}" in warnings[0]
+        rebuilt = json.loads(_cache_file(tmp_path).read_text())
+        assert rebuilt["version"] == 6
+
+    def test_unshallowing_invalidates_empty_shallow_cache(self, tmp_path):
+        _commit_coupled_pair(tmp_path)
+        shallow = tmp_path.parent / f"{tmp_path.name}-shallow"
+        subprocess.run(
+            ["git", "clone", "--depth", "1", f"file://{tmp_path}", str(shallow)],
+            check=True,
+            capture_output=True,
+        )
+
+        assert coupling_warnings("a.py", shallow) == []
+        _git(shallow, "fetch", "--unshallow")
+        after = coupling_warnings("a.py", shallow)
+        assert after and "b.py" in after[0]
+
+    def test_modified_paths_and_rename_sources_handle_staged_git_mv(self, tmp_path):
+        from black_box_unlock.guard import modified_paths, staged_rename_sources
+
+        _commit_coupled_pair(tmp_path)
+        _git(tmp_path, "mv", "b.py", "b_renamed.py")
+
+        assert {"b.py", "b_renamed.py"} <= modified_paths(tmp_path)
+        assert staged_rename_sources(tmp_path) == {"b_renamed.py": "b.py"}

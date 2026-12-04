@@ -42,7 +42,12 @@ bbu review-change --profile release --days 90
 ```
 
 The MCP `review_change` tool accepts the same `profile`, `days`,
-`min_coupling`, `min_shared_revisions`, and `include_ci` values.
+`min_coupling`, `min_shared_revisions`, and `include_ci` values. Call the
+`doctor` MCP tool (or `bbu doctor`) to inspect the active `.bbu.toml`
+configuration, `default_profile`, and per-profile settings. Defining a
+`[profiles.default]` table applies automatically even when `default_profile`
+is omitted. For CI or script gates, pass `--fail-on actionable` (or specific
+action kinds) to `bbu review-change` to exit `3` when matching actions fire.
 
 ## Coupling policy
 

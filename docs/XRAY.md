@@ -26,21 +26,28 @@ still wins) so hunk headers carry real function context.
 
 - **Python**: each revision's content is fetched (`git show`, newest-first, capped at
   200 revisions like CodeScene) and hunks are attributed per line to exact `ast` spans —
-  decorator-aware, with `Class.method` qualified names. Added lines map through the
-  commit's own snapshot and deleted lines through its parent's snapshot, so removed
-  code lands on the function that held it. Revisions that don't parse
-  (e.g. Python 2 history) fall back to indentation-based boundary detection.
-  A snapshot that hits the interpreter recursion limit is treated as unparseable, and
-  the lines on that side of the diff (added lines for the commit's snapshot, deleted
-  lines for the parent's) fall back to header-name attribution. When the current
-  snapshot is unparseable, every tallied name is listed, including functions that no
-  longer exist, because there is no current span list to filter against.
-- **Other languages** (~27 covered by git's drivers): attribution uses the hunk-header
-  function name. Boundaries and complexity are unknown there, so those functions rank
-  by revisions with `complexity` and `hotspot_score` `null` and
+  decorator-aware, with `Class.method` qualified names (keeping `@property`, `@x.setter`,
+  and `@x.deleter` distinct). Added lines map through the commit's own snapshot and
+  deleted lines through its parent's snapshot, so removed code lands on the function that
+  held it. Revisions that don't parse (e.g. Python 2 history) fall back to
+  indentation-based boundary detection. A snapshot that hits the interpreter recursion
+  limit is treated as unparseable, and the lines on that side of the diff (added lines
+  for the commit's snapshot, deleted lines for the parent's) fall back to header-name
+  attribution. When the current snapshot is unparseable, every tallied name is listed,
+  including functions that no longer exist, because there is no current span list to
+  filter against.
+- **JS/TS, Go, Rust, Ruby, Java, Kotlin, C#, Swift, PHP, and Dart**: zero-dependency
+  comment/string-aware span scanners extract per-function line ranges (`start_line`,
+  `end_line`), indentation complexity (auto-detecting 2-space vs. 4-space indentation),
+  and `hotspot_score`, with qualified `Class.method` / `Receiver.method` / `Impl.fn`
+  names.
+- **Other diff-driver languages** (such as C/C++, Perl, Elixir, Bash, CSS, HTML,
+  Markdown): attribution uses the hunk-header function name. Boundaries and complexity
+  are unknown there, so those functions rank by revisions with `complexity` and
+  `hotspot_score` `null` and
   `score_unavailable_reason: "no span attribution for this language"`.
-- **Unsupported languages** (any extension without a git diff driver, such as `.js` or
-  `.ts`): X-Ray does not guess. `bbu xray` returns no functions and
+- **Unsupported languages** (any extension without a diff driver, such as `.zig` or
+  `.lua`): X-Ray does not guess. `bbu xray` returns no functions and
   `"skipped": "unsupported language"`; the top-hotspot pass in `analyze-repo` sets
   `xray_skipped` on that file and does not count it in `xrayed_files`.
 

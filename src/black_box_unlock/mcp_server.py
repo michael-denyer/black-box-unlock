@@ -425,9 +425,10 @@ def xray_file(
     instability - the highest-scoring functions are the precise refactoring
     and review targets. The coupling list shows function pairs that change
     together (>= min_coupling ratio): edit one, check its partners. Python
-    files get exact attribution; other languages with a git diff driver are
-    ranked by revisions only; extensions without one return no functions and
-    "skipped": "unsupported language".
+    (AST) and JS/TS, Go, Rust, Ruby, Java, Kotlin, C#, Swift, PHP, and Dart
+    files receive per-function spans, complexity, and hotspot scores; other
+    languages with a git diff driver rank by revisions only; extensions
+    without one return no functions and "skipped": "unsupported language".
 
     file_path may be repo-relative or absolute inside the repo. Always computed
     fresh from git, never cached; the result has a ``provenance`` object.

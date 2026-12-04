@@ -296,7 +296,8 @@ class TestValidateCommand:
             ]
             result = runner.invoke(app, ["validate", "--repo", "bad", "--repo", "good"])
         assert result.exit_code == 0
-        assert "too little history" in result.stdout
+        assert "too little history" in result.stderr
+        assert "too little history" not in result.stdout
 
     def test_all_repos_failing_exits_nonzero(self):
         with patch("black_box_unlock.validation.validate_repo") as mock_validate:
@@ -479,8 +480,9 @@ include_ci = true
         )
 
         assert result.exit_code == 1
-        assert "Invalid .bbu.toml" in result.stdout
-        assert "Traceback" not in result.stdout
+        assert result.stdout == ""
+        assert "Invalid .bbu.toml" in result.stderr
+        assert "Traceback" not in result.stderr
 
 
 @pytest.mark.parametrize(("omitted", "announced"), [(1, True), (0, False)])
@@ -624,8 +626,9 @@ class TestDoctorCommand:
 
         result = runner.invoke(app, ["doctor", "--repo", str(repo)])
 
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         parsed = json.loads(result.stdout)
+        assert parsed["ok"] is False
         assert parsed["checks"]["git"] is False
         assert parsed["hook_log"] == {"path": None, "last_line": None}
 
@@ -748,4 +751,96 @@ class TestCouplingGuardHookOutsideRepo:
 
         empty_base = runner.invoke(app, ["review-change", "--repo", str(repo), "--base", ""])
         assert empty_base.exit_code == 1
-        assert "Error:" in empty_base.stdout
+        assert empty_base.stdout == ""
+        assert "Error:" in empty_base.stderr
+
+
+class TestReviewChangeFailOnAndStreams:
+    def test_fail_on_uses_exit_code_3_and_ignores_unlisted_focus_review(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.email", "dev@example.com")
+        _git(repo, "config", "user.name", "Dev")
+        (repo / "src").mkdir()
+        (repo / "tests").mkdir()
+        (repo / "src" / "app.py").write_text("x = 1\n")
+        (repo / "tests" / "test_app.py").write_text("assert 1 == 1\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "fix: initial bug")
+
+        # Edit both source and test -> only focus_review fires (immutable history)
+        (repo / "src" / "app.py").write_text("x = 2\n")
+        (repo / "tests" / "test_app.py").write_text("assert 2 == 2\n")
+
+        actionable = runner.invoke(
+            app, ["review-change", "--repo", str(repo), "--fail-on", "actionable"]
+        )
+        assert actionable.exit_code == 0
+        assert [a["kind"] for a in json.loads(actionable.stdout)["actions"]] == ["focus_review"]
+
+        focus_gate = runner.invoke(
+            app, ["review-change", "--repo", str(repo), "--fail-on", "focus_review"]
+        )
+        assert focus_gate.exit_code == 3
+        assert json.loads(focus_gate.stdout)["kind"] == "review"
+
+    def test_fail_on_evaluates_actions_before_max_actions_truncation(self, tmp_path):
+        repo = _coupled_repo(tmp_path / "repo")
+        (repo / ".bbu.toml").write_text("[profiles.tight]\nmax_actions = 1\n")
+        (repo / "a.py").write_text("a = 99\n")
+
+        # With max_actions=1, actions only shows check_coupled_paths, omitting add_or_update_tests
+        result = runner.invoke(
+            app,
+            [
+                "review-change",
+                "--repo",
+                str(repo),
+                "--profile",
+                "tight",
+                "--fail-on",
+                "add_or_update_tests",
+            ],
+        )
+
+        assert result.exit_code == 3
+        parsed = json.loads(result.stdout)
+        assert [a["kind"] for a in parsed["actions"]] == ["check_coupled_paths"]
+        assert parsed["omitted_actions"] >= 1
+
+    def test_fail_on_rejects_unknown_kind_with_usage_exit_2(self, tmp_path):
+        result = runner.invoke(app, ["review-change", "--repo", str(tmp_path), "--fail-on", "nope"])
+        assert result.exit_code == 2
+
+    def test_cli_errors_do_not_strip_rich_markup_or_pollute_stdout(self, tmp_path):
+        result = runner.invoke(
+            app, ["review-change", "--repo", str(tmp_path), "--profile", "[red]oops[/red]"]
+        )
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        assert "[red]oops[/red]" in result.stderr
+
+    def test_no_color_disables_ansi_in_piped_stderr(self):
+        import os
+        import sys
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "black_box_unlock.cli",
+                "--verbose",
+                "analyze-repo",
+                "--no-ci",
+                "--xray-top",
+                "0",
+                "--days",
+                "7",
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "NO_COLOR": "1"},
+        )
+        assert proc.returncode == 0
+        assert "\x1b" not in proc.stderr

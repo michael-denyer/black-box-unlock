@@ -1,9 +1,7 @@
 """Black Box Unlock CLI - Code forensics commands."""
 
 import json
-import shutil
 import statistics
-import subprocess
 import sys
 from enum import Enum
 from pathlib import Path
@@ -15,18 +13,30 @@ from rich.console import Console
 
 from black_box_unlock import __version__, guard, validation
 from black_box_unlock.analysis import SHALLOW_CLONE_WARNING, export_to_json, run_analysis
-from black_box_unlock.config import load_project_config, resolve_coupling_policy
+from black_box_unlock.config import resolve_coupling_policy
 from black_box_unlock.core.exceptions import (
     BlackBoxUnlockError,
     NotAGitRepoError,
     RepositoryPathError,
 )
 from black_box_unlock.core.logging import configure_logging
+from black_box_unlock.doctor import diagnose_repo
 from black_box_unlock.git import xray as xray_mod
 from black_box_unlock.git.changes import ChangeMode, ChangeSelector, selector_for
 from black_box_unlock.git.run import is_shallow, relative_to_repo, repo_toplevel, resolve_repo_root
 from black_box_unlock.review import ChangeReview, ChangeReviewRequest, run_change_review
 from black_box_unlock.visualization.html import generate_html_report
+
+REVIEW_ACTIONS_EXIT_CODE = 3
+_VALID_FAIL_ON_KINDS = frozenset(
+    {
+        "check_coupled_paths",
+        "add_or_update_tests",
+        "inspect_ci_failures",
+        "focus_review",
+    }
+)
+_ACTIONABLE_FAIL_ON_KINDS = frozenset({"check_coupled_paths", "add_or_update_tests"})
 
 
 def _version_callback(value: bool) -> None:
@@ -53,6 +63,39 @@ app = typer.Typer(
     callback=_main_callback,
 )
 console = Console()
+err_console = Console(stderr=True)
+
+
+def _print_error(message: object) -> None:
+    """Write a clean error line to stderr without interpreting Rich markup in message."""
+    err_console.print(f"Error: {message}", markup=False, highlight=False)
+
+
+def _parse_fail_on(values: list[str] | None) -> frozenset[str]:
+    """Parse repeatable or comma-separated --fail-on action kinds."""
+    if not values:
+        return frozenset()
+    selected: set[str] = set()
+    invalid: list[str] = []
+    for raw in values:
+        for item in raw.split(","):
+            token = item.strip()
+            if not token:
+                continue
+            if token == "actionable":
+                selected.update(_ACTIONABLE_FAIL_ON_KINDS)
+            elif token in _VALID_FAIL_ON_KINDS:
+                selected.add(token)
+            else:
+                invalid.append(token)
+    if invalid:
+        valid = ", ".join([*sorted(_VALID_FAIL_ON_KINDS), "actionable"])
+        raise typer.BadParameter(
+            f"Unknown --fail-on action kind(s): {', '.join(invalid)}; valid values: {valid}"
+        )
+    if not selected:
+        raise typer.BadParameter("--fail-on must name at least one action kind")
+    return frozenset(selected)
 
 
 class OutputFormat(str, Enum):
@@ -122,7 +165,7 @@ def analyze_repo(  # [1a.1] Main analysis command
         )
         _warn_if_shallow(repo_path)
     except BlackBoxUnlockError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        _print_error(e)
         raise typer.Exit(code=1) from e
 
     match output:
@@ -298,8 +341,19 @@ def review_change_command(
         "--include-ci/--no-include-ci",
         help="Override whether the profile includes GitHub Actions evidence",
     ),
+    fail_on: list[str] | None = typer.Option(
+        None,
+        "--fail-on",
+        help=(
+            "Exit 3 when any listed action kind fires (check_coupled_paths, "
+            "add_or_update_tests, inspect_ci_failures, focus_review, or "
+            "'actionable' for check_coupled_paths + add_or_update_tests; "
+            "repeatable or comma-separated)"
+        ),
+    ),
 ) -> None:
     """Review the selected change and emit at most three evidence-backed actions."""
+    fail_on_kinds = _parse_fail_on(fail_on)
     try:
         selector = _review_selector(base, staged, working_tree)
         try:
@@ -319,7 +373,7 @@ def review_change_command(
         )
         _warn_if_shallow(repo_root)
     except (BlackBoxUnlockError, ValidationError) as error:
-        console.print(f"[red]Error:[/red] {error}")
+        _print_error(error)
         raise typer.Exit(code=1) from error
     if isinstance(result, ChangeReview) and result.omitted_actions:
         logger.warning(
@@ -328,55 +382,19 @@ def review_change_command(
             result.parameters.max_actions,
         )
     print(json.dumps(result.model_dump(mode="json"), indent=2))
+    if isinstance(result, ChangeReview) and (fail_on_kinds & set(result.all_action_kinds)):
+        raise typer.Exit(code=REVIEW_ACTIONS_EXIT_CODE)
 
 
 @app.command()
 def doctor(
     repo: Path = typer.Option(Path("."), "--repo", help="Repository root"),
 ) -> None:
-    """Report whether local review dependencies are available."""
-    resolved = repo.resolve()
-    try:
-        repo_root: Path | None = resolve_repo_root(resolved)
-    except (BlackBoxUnlockError, OSError):
-        repo_root = None
-    try:
-        hook_log: Path | None = guard.hook_log_path(repo_root or resolved)
-    except (BlackBoxUnlockError, OSError, subprocess.CalledProcessError):
-        hook_log = None
-    hook_log_last_line = guard.last_hook_failure(hook_log) if hook_log is not None else None
-    config_error: str | None = None
-    try:
-        config = load_project_config(repo_root or resolved)
-    except BlackBoxUnlockError as error:
-        config = None
-        config_error = str(error)
-    checks = {
-        "git": shutil.which("git") is not None,
-        "repository": repo_root is not None,
-        "bbu": shutil.which("bbu") is not None,
-        "bbu_mcp": shutil.which("bbu-mcp") is not None,
-        "gh_optional": shutil.which("gh") is not None,
-        "config": config is not None,
-    }
-    print(
-        json.dumps(
-            {
-                "ok": checks["git"] and checks["repository"] and checks["config"],
-                "checks": checks,
-                "config": {
-                    "profiles": sorted(config.profiles) if config is not None else [],
-                    "path_role_rules": len(config.path_roles) if config is not None else 0,
-                    "error": config_error,
-                },
-                "hook_log": {
-                    "path": str(hook_log) if hook_log is not None else None,
-                    "last_line": hook_log_last_line,
-                },
-            },
-            indent=2,
-        )
-    )
+    """Report whether local review dependencies and configuration are available."""
+    report = diagnose_repo(repo)
+    print(json.dumps(report, indent=2))
+    if not report["ok"]:
+        raise typer.Exit(code=1)
 
 
 def _render_validation_report(report: validation.ValidationReport) -> str:
@@ -446,7 +464,7 @@ def validate(
                 repo_root = repo
             results.append(validation.validate_repo(repo_root, days=days, split=split))
         except BlackBoxUnlockError as e:
-            console.print(f"[red]Error:[/red] {repo}: {e}")
+            _print_error(f"{repo}: {e}")
     usable = [r for r in results if not r.insufficient_data]
     if json_output:
         print(json.dumps([r.model_dump(mode="json") for r in results], indent=2))
@@ -495,7 +513,7 @@ def xray(
             repo_root, rel_path, days=days, rev_cap=cap, min_coupling=min_coupling
         )
     except BlackBoxUnlockError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        _print_error(e)
         raise typer.Exit(code=1) from e
     print(json.dumps(result.model_dump(mode="json"), indent=2))
 

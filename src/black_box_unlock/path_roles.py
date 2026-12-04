@@ -111,6 +111,7 @@ _TOP_LEVEL_CONFIG_DIRS = frozenset(
 )
 _CONFIG_NAMES = frozenset(
     {
+        ".mcp.json",
         "composer.json",
         "dockerfile",
         "jsconfig.json",

@@ -10,44 +10,59 @@ so a new commit or a new hour triggers a fresh analysis. Every result carries a
 
 import functools
 import subprocess
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
-from typing import ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from pydantic import ValidationError
 
+from . import __version__
 from .analysis import build_provenance, run_analysis
 from .config import CONFIG_FILE_NAME
 from .core.exceptions import BlackBoxUnlockError, NotAGitRepoError
 from .core.models import AnalysisResult, FileForensics
+from .doctor import diagnose_repo
 from .git.changes import ChangeMode, selector_for
 from .git.ownership import ownership_risk
-from .git.run import head_oid, relative_to_repo, resolve_repo_root, run_git
+from .git.run import head_oid, is_shallow, relative_to_repo, resolve_repo_root, run_git
 from .git.xray import xray_file as _xray_file
 from .path_roles import PathRole
 from .review import ChangeReviewRequest
 from .review import run_change_review as _run_change_review
 
-mcp = MCPServer("black-box-unlock")  # [1b] MCP server - forensic signals as agent tools
+mcp = MCPServer(
+    "black-box-unlock",
+    version=__version__,
+)  # [1b] MCP server - forensic signals as agent tools
 
 _CACHE_SIZE = 8
-_cache: OrderedDict[tuple[str, str | None, int, tuple[int, int] | None, int], AnalysisResult] = (
-    OrderedDict()
-)
+_CacheKey = tuple[
+    str,
+    str | None,
+    int,
+    bool,
+    tuple[int, int] | None,
+    tuple[int, int] | None,
+    int,
+]
+_cache: OrderedDict[_CacheKey, AnalysisResult] = OrderedDict()
+_cache_lock = threading.Lock()
 
 
 def _hour_bucket() -> int:
     return int(time.time() // 3600)
 
 
-def _config_fingerprint(root: Path) -> tuple[int, int] | None:
-    """Return (mtime_ns, size) for .bbu.toml so config edits invalidate the cache."""
+def _file_fingerprint(path: Path) -> tuple[int, int] | None:
+    """Return (mtime_ns, size) for path so edits invalidate the cache."""
     try:
-        stat = (root / CONFIG_FILE_NAME).stat()
+        stat = path.stat()
     except OSError:
         return None
     return (stat.st_mtime_ns, stat.st_size)
@@ -73,27 +88,39 @@ def _validate_unit_interval(name: str, value: float) -> None:
 def _analysis(repo_path: str, days: int, include_ci: bool = False) -> AnalysisResult:
     """Run (or reuse) an analysis for the repo's current HEAD.
 
-    The key holds the HEAD oid, .bbu.toml fingerprint, and current hour, so a
-    new commit, config edit, or rolled ``--days`` window forces a re-run.
-    Calls with ``include_ci=True`` always run fresh because remote CI runs
-    change independently of local HEAD. X-Ray is off here: ``xray_file`` is
-    the on-demand path.
+    The key holds the HEAD oid, shallow-clone state, .bbu.toml and .mailmap
+    fingerprints, and current hour, so a new commit, unshallow, config/mailmap
+    edit, or rolled ``--days`` window forces a re-run. Calls with
+    ``include_ci=True`` always run fresh because remote CI runs change
+    independently of local HEAD. X-Ray is off here: ``xray_file`` is the
+    on-demand path.
     """
     _validate_positive("days", days)
     root = resolve_repo_root(Path(repo_path)).resolve()
     if include_ci:
         return run_analysis(root, days=days, include_ci=True, xray_top=0)
     oid = head_oid(root)
-    key = (str(root), oid, days, _config_fingerprint(root), _hour_bucket())
-    hit = _cache.get(key)
-    if hit is not None:
-        _cache.move_to_end(key)
-        provenance = hit.provenance.model_copy(update={"cached": True})
-        return hit.model_copy(update={"provenance": provenance})
+    shallow = is_shallow(root) if (root / ".git").exists() else False
+    key: _CacheKey = (
+        str(root),
+        oid,
+        days,
+        shallow,
+        _file_fingerprint(root / CONFIG_FILE_NAME),
+        _file_fingerprint(root / ".mailmap"),
+        _hour_bucket(),
+    )
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is not None:
+            _cache.move_to_end(key)
+            provenance = hit.provenance.model_copy(update={"cached": True})
+            return hit.model_copy(update={"provenance": provenance})
     result = run_analysis(root, days=days, include_ci=False, xray_top=0)
-    _cache[key] = result
-    while len(_cache) > _CACHE_SIZE:
-        _cache.popitem(last=False)
+    with _cache_lock:
+        _cache[key] = result
+        while len(_cache) > _CACHE_SIZE:
+            _cache.popitem(last=False)
     return result
 
 
@@ -101,17 +128,33 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
-def _tool(fn: Callable[_P, _R]) -> Callable[_P, _R]:
-    """Register fn as a tool, surfacing domain and validation errors as ToolError."""
+def _tool(*, open_world: bool) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    """Register fn as a read-only MCP tool with accurate annotations and error mapping."""
+    annotations = ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=open_world,
+    )
 
-    @functools.wraps(fn)
-    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-        try:
-            return fn(*args, **kwargs)
-        except (BlackBoxUnlockError, ValidationError, ValueError) as e:
-            raise ToolError(str(e)) from e
+    def decorator(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+        @functools.wraps(fn)
+        def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            try:
+                return fn(*args, **kwargs)
+            except (BlackBoxUnlockError, ValidationError, ValueError) as e:
+                raise ToolError(str(e)) from e
+            except subprocess.CalledProcessError as e:
+                detail = (
+                    e.stderr.decode(errors="ignore").strip()
+                    if isinstance(e.stderr, bytes)
+                    else (e.stderr or "").strip()
+                )
+                raise ToolError(detail or str(e)) from e
 
-    return mcp.tool()(wrapper)
+        return mcp.tool(annotations=annotations)(wrapper)
+
+    return decorator
 
 
 def _parse_roles(roles: list[str] | None) -> set[PathRole] | None:
@@ -127,7 +170,7 @@ def _parse_roles(roles: list[str] | None) -> set[PathRole] | None:
     return {PathRole(name) for name in roles}
 
 
-def _file_dict(f: FileForensics, *, include_coupling: bool = True) -> dict:
+def _file_dict(f: FileForensics, *, include_coupling: bool = True) -> dict[str, Any]:
     """Dump a file for a tool result; the MCP analysis never runs X-Ray, so say so.
 
     List views such as ``get_hotspots`` and ``get_repo_overview`` omit the full
@@ -144,7 +187,7 @@ def _file_dict(f: FileForensics, *, include_coupling: bool = True) -> dict:
     return data
 
 
-def _provenance(result: AnalysisResult) -> dict:
+def _provenance(result: AnalysisResult) -> dict[str, Any]:
     return result.provenance.model_dump(mode="json")
 
 
@@ -177,14 +220,14 @@ def _find_file(repo_path: str, file_path: str, days: int, result: AnalysisResult
     raise _no_history(repo_path, rel, days)
 
 
-@_tool
+@_tool(open_world=True)
 def get_hotspots(
     repo_path: str = ".",
     days: int = 30,
     top_n: int = 10,
     include_ci: bool = False,
     roles: list[str] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Top hotspot files (commits x complexity), with bug-fix and CI failure counts.
 
     Use this to prioritize code review and refactoring: the highest-scoring
@@ -207,18 +250,19 @@ def get_hotspots(
     files = [f for f in result.files if wanted is None or f.path_role in wanted]
     return {
         "hotspots": [_file_dict(f, include_coupling=False) for f in files[:top_n]],
+        "ci_status": result.ci_status.model_dump(mode="json"),
         "provenance": _provenance(result),
     }
 
 
-@_tool
+@_tool(open_world=True)
 def get_repo_overview(
     repo_path: str = ".",
     days: int = 90,
     top_n: int = 5,
     include_ci: bool = False,
     roles: list[str] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Compact repository forensic overview: top hotspots, top couplings, diffuse ownership, and summary.
 
     Use this instead of dumping full JSON from ``bbu analyze-repo`` when
@@ -259,7 +303,7 @@ def get_repo_overview(
         if f.is_high_risk
     ][:top_n]
 
-    overview: dict = {
+    overview: dict[str, Any] = {
         "repo": result.repo,
         "summary": result.summary.model_dump(mode="json"),
         "hotspots": [_file_dict(f, include_coupling=False) for f in ranked_files[:top_n]],
@@ -273,13 +317,13 @@ def get_repo_overview(
     return overview
 
 
-@_tool
+@_tool(open_world=True)
 def get_file_forensics(
     file_path: str,
     repo_path: str = ".",
     days: int = 30,
     include_ci: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Full forensic record for one file: churn, complexity, authors, coupling, CI failures.
 
     file_path may be repo-relative or an absolute path inside the repo. Errors
@@ -292,16 +336,20 @@ def get_file_forensics(
     """
     result = _analysis(repo_path, days, include_ci)
     found = _find_file(repo_path, file_path, days, result)
-    return {**_file_dict(found), "provenance": _provenance(result)}
+    return {
+        **_file_dict(found),
+        "ci_status": result.ci_status.model_dump(mode="json"),
+        "provenance": _provenance(result),
+    }
 
 
-@_tool
+@_tool(open_world=False)
 def get_coupled_files(
     file_path: str,
     repo_path: str = ".",
     days: int = 30,
     include_ci: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Files that change together with the given file (hidden dependencies).
 
     Warn before editing: if you change this file, its coupled files
@@ -318,7 +366,7 @@ def get_coupled_files(
 
     Set include_ci=True to include CI build-failure counts; slower, needs gh.
     """
-    result = _analysis(repo_path, days, include_ci)
+    result = _analysis(repo_path, days, include_ci=False)
     found = _find_file(repo_path, file_path, days, result)
     return {
         "coupled_files": [c.model_dump(mode="json") for c in found.coupled_with],
@@ -326,13 +374,13 @@ def get_coupled_files(
     }
 
 
-@_tool
+@_tool(open_world=False)
 def get_ownership(
     file_path: str,
     repo_path: str = ".",
     days: int = 30,
     include_ci: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Who owns a file, how concentrated that is, and how recently it was touched.
 
     Bot commits are ignored for all three numbers below. Authors are
@@ -358,7 +406,7 @@ def get_ownership(
 
     Set include_ci=True to include CI build-failure counts; slower, needs gh.
     """
-    result = _analysis(repo_path, days, include_ci)
+    result = _analysis(repo_path, days, include_ci=False)
     f = _find_file(repo_path, file_path, days, result)
     return {
         "path": f.path,
@@ -373,8 +421,8 @@ def get_ownership(
     }
 
 
-@_tool
-def get_ci_failures(repo_path: str = ".") -> dict:
+@_tool(open_world=True)
+def get_ci_failures(repo_path: str = ".") -> dict[str, Any]:
     """Failed CI runs and implicated files, with most-failing files first.
 
     Scans workflow runs created in the last 30 days (at most 10 pages of 100).
@@ -394,8 +442,8 @@ def get_ci_failures(repo_path: str = ".") -> dict:
     }
 
 
-@_tool
-def get_flaky_steps(repo_path: str = ".") -> dict:
+@_tool(open_world=True)
+def get_flaky_steps(repo_path: str = ".") -> dict[str, Any]:
     """CI steps that failed then passed on re-run (unreliable tests/infra).
 
     Scans workflow runs created in the last 30 days (at most 10 pages of 100).
@@ -411,14 +459,14 @@ def get_flaky_steps(repo_path: str = ".") -> dict:
     }
 
 
-@_tool
+@_tool(open_world=False)
 def xray_file(
     file_path: str,
     repo_path: str = ".",
     days: int = 365,
     revision_cap: int = 200,
     min_coupling: float = 0.3,
-) -> dict:
+) -> dict[str, Any]:
     """Per-function churn for one file (Tornhill's X-Ray).
 
     Use after get_hotspots: X-Ray a hot file to see which functions drive its
@@ -451,31 +499,40 @@ def xray_file(
     return {**result.model_dump(mode="json"), "provenance": provenance.model_dump(mode="json")}
 
 
-@_tool
+@_tool(open_world=True)
 def review_change(
     repo_path: str = ".",
-    mode: ChangeMode = "working_tree",
-    base_ref: str = "origin/main",
+    mode: ChangeMode | None = None,
+    base_ref: str | None = None,
     profile: str | None = None,
     days: int | None = None,
     min_coupling: float | None = None,
     min_shared_revisions: int | None = None,
     include_ci: bool | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Review a current change and return at most three evidence-backed actions.
 
     ``base`` includes branch commits and all local layers from the merge base.
     ``staged`` reads only the index. ``working_tree`` reads unstaged and
-    untracked files. Review always runs fresh. CI stays off unless a selected
-    profile or ``include_ci`` turns it on. ``min_coupling`` and
-    ``min_shared_revisions`` override the ``.bbu.toml`` coupling policy;
-    ``min_coupling`` applies to the share of the changed file's revisions
-    that also changed the partner.
+    untracked files (the default when both ``mode`` and ``base_ref`` are
+    omitted). Passing ``base_ref`` without ``mode`` selects ``base`` mode;
+    passing ``base_ref`` together with ``mode="staged"`` or
+    ``mode="working_tree"`` raises a ``ToolError``. Review always runs fresh.
+    CI stays off unless a selected profile or ``include_ci`` turns it on.
+    ``min_coupling`` and ``min_shared_revisions`` override the ``.bbu.toml``
+    coupling policy; ``min_coupling`` applies to the share of the changed
+    file's revisions that also changed the partner.
     """
+    if base_ref is not None and mode in {"staged", "working_tree"}:
+        raise ToolError(f"base_ref cannot be used with mode={mode!r}; use mode='base' or omit mode")
+    resolved_mode: ChangeMode = (
+        mode if mode is not None else ("base" if base_ref is not None else "working_tree")
+    )
+    resolved_base_ref = base_ref if base_ref is not None else "origin/main"
     result = _run_change_review(
         Path(repo_path),
         ChangeReviewRequest(
-            selector=selector_for(mode, base_ref),
+            selector=selector_for(resolved_mode, resolved_base_ref),
             profile=profile,
             days=days,
             min_coupling=min_coupling,
@@ -484,6 +541,17 @@ def review_change(
         ),
     )
     return result.model_dump(mode="json")
+
+
+@_tool(open_world=False)
+def doctor(repo_path: str = ".") -> dict[str, Any]:
+    """Report local dependencies, repository validity, ``.bbu.toml`` config/profiles, and hook log.
+
+    Use this to discover available review profiles, default profile settings,
+    coupling thresholds, or why a hook or tool failed locally. Always runs
+    locally with no network calls.
+    """
+    return diagnose_repo(Path(repo_path))
 
 
 def main() -> None:

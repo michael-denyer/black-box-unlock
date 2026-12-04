@@ -97,12 +97,15 @@ def coupling_evidence(
 
     evidence: list[CouplingEvidence] = []
     for coupling in analysis.couplings:
-        changed_path = next(
-            (path for path in (coupling.file_a, coupling.file_b) if path in selected_paths), None
-        )
-        if changed_path is None:
+        changed_candidates = [
+            path for path in (coupling.file_a, coupling.file_b) if path in selected_paths
+        ]
+        if not changed_candidates:
             continue
-        info = coupling_info_for(coupling, changed_path)
+        changed_path, info = max(
+            ((path, coupling_info_for(coupling, path)) for path in changed_candidates),
+            key=lambda pair: (pair[1].rate_to_partner, pair[1].rate_lower_bound),
+        )
         if info.file == changed_path or info.rate_to_partner < parameters.coupling.min_ratio:
             continue
         item = CouplingEvidence(

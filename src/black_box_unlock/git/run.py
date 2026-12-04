@@ -13,10 +13,18 @@ from ..core.exceptions import GitToolNotFoundError, NotAGitRepoError, Repository
 _UNBORN_HEAD_MARKERS = ("does not have any commits", "bad default revision")
 
 
-def _run(cmd: list[str], *, text: bool, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+def _run(
+    cmd: list[str],
+    *,
+    text: bool,
+    stdin: bytes | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess:
     """Run cmd checked, mapping a missing git binary. A failed command propagates."""
     try:
-        return subprocess.run(cmd, input=stdin, capture_output=True, text=text, check=True)
+        return subprocess.run(
+            cmd, input=stdin, capture_output=True, text=text, check=True, timeout=timeout
+        )
     except FileNotFoundError as e:
         raise GitToolNotFoundError("git not found on PATH") from e
 
@@ -43,10 +51,12 @@ def _git_command(repo_path: Path, args: list[str], config: list[str] | None = No
 def resolve_repo_root(path: Path) -> Path:
     """Return the repository root for path, supporting subdirectories and linked worktrees.
 
-    Fast-paths an existing repository root so unit tests with synthetic ``.git``
-    directories do not shell out unnecessarily.
+    Fast-paths an existing ``.git`` directory so unit tests with synthetic ``.git``
+    directories do not shell out unnecessarily. Linked worktrees (where ``.git`` is
+    a file pointing at a gitdir) are always verified via ``git rev-parse`` so stale
+    or broken worktree pointers raise ``NotAGitRepoError``.
     """
-    if (path / ".git").exists():
+    if (path / ".git").is_dir():
         return path
     return repo_toplevel(path.resolve())
 
@@ -74,6 +84,7 @@ def run_git(
     *,
     config: list[str] | None = None,
     tolerate_unborn: bool = False,
+    timeout: float | None = None,
 ) -> str:
     """Run a checked git command in repo_path and return stdout.
 
@@ -86,7 +97,7 @@ def run_git(
         GitToolNotFoundError: If the git binary is not installed.
     """
     try:
-        result = _run(_git_command(repo_path, args, config), text=True)
+        result = _run(_git_command(repo_path, args, config), text=True, timeout=timeout)
     except subprocess.CalledProcessError as e:
         if (
             tolerate_unborn

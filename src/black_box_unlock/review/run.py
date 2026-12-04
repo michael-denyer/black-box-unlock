@@ -57,6 +57,13 @@ def _current_repo_paths(
     return (head_paths(repo_root, rev) | current_paths) - gone_paths
 
 
+def _shallow_warnings(repo_root: Path) -> list[str]:
+    try:
+        return [SHALLOW_CLONE_WARNING] if is_shallow(repo_root) else []
+    except NotAGitRepoError:
+        return []
+
+
 def run_change_review(
     repo_path: Path,
     request: ChangeReviewRequest,
@@ -75,6 +82,7 @@ def run_change_review(
             generated_at=datetime.now(timezone.utc),
             provenance=change_set.provenance,
             parameters=policy,
+            warnings=_shallow_warnings(repo_root),
             ci_status=SignalStatus(),
         )
     current_paths = frozenset(

@@ -25,6 +25,8 @@ def resolve_review_settings(
     """
     config = load_project_config(repo_path)
     name = request.profile if request.profile is not None else config.default_profile
+    if name is None and "default" in config.profiles:
+        name = "default"
     parameters = ReviewParameters(
         coupling=config.coupling,
         profile=name or "default",

@@ -1,6 +1,11 @@
 """Unit tests for temporal coupling detection."""
 
-from black_box_unlock.core.models import CouplingPolicy, TemporalCoupling
+from black_box_unlock.core.models import (
+    MAX_COUPLING_SAMPLE_COMMITS,
+    CouplingPolicy,
+    TemporalCoupling,
+    coupling_info_for,
+)
 from black_box_unlock.git.coupling import analyze_temporal_coupling
 from black_box_unlock.git.log import exclude_bulk
 from tests.factories import make_commit
@@ -182,6 +187,23 @@ class TestAnalyzeTemporalCoupling:
         assert [(pair.file_a, pair.file_b) for pair in result] == [
             ("src/repeated.py", "tests/test_repeated.py")
         ]
+
+    def test_records_up_to_three_most_recent_shared_commit_shas(self):
+        history = [
+            make_commit(["a.py"], sha="solo-newest"),
+            make_commit(["a.py", "b.py"], sha="shared-4"),
+            make_commit(["a.py", "b.py"], sha="shared-3"),
+            make_commit(["b.py"], sha="solo-mid"),
+            make_commit(["a.py", "b.py"], sha="shared-2"),
+            make_commit(["a.py", "b.py"], sha="shared-1"),
+        ]
+
+        [pair] = _pairs(history)
+
+        assert len(pair.recent_shared_commits) == MAX_COUPLING_SAMPLE_COMMITS
+        assert pair.recent_shared_commits == ["shared-4", "shared-3", "shared-2"]
+        info = coupling_info_for(pair, "a.py")
+        assert info.recent_shared_commits == ["shared-4", "shared-3", "shared-2"]
 
 
 class TestExcludeBulk:

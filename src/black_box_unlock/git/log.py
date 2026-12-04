@@ -46,6 +46,7 @@ class CommitFile(BaseModel):
 class Commit(BaseModel):
     """One commit's history record. The timestamp is parsed once, here at the boundary."""
 
+    sha: str = ""
     timestamp: datetime
     author_email: str = ""
     message: str = ""
@@ -245,6 +246,7 @@ def _resolve_dag_names(
 
 def _materialize_commit(raw: _RawCommit, current_names: dict[str, str]) -> Commit:
     commit = Commit(
+        sha=raw.sha,
         timestamp=raw.timestamp,
         author_email=raw.author_email,
         message=raw.message,

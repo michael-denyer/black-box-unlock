@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from itertools import combinations
 
 from ..core.models import (
+    MAX_COUPLING_SAMPLE_COMMITS,
     CouplingInfo,
     CouplingPolicy,
     TemporalCoupling,
@@ -49,13 +50,19 @@ def analyze_temporal_coupling(  # [3b] Find co-changing files
     """
     commit_counts: dict[str, int] = defaultdict(int)
     co_change_counts: dict[tuple[str, str], int] = defaultdict(int)
+    recent_shared_commits: dict[tuple[str, str], list[str]] = defaultdict(list)
 
     for commit in commits:
         files = sorted({f.path for f in commit.files})
         for path in files:
             commit_counts[path] += 1
         for file_a, file_b in combinations(files, 2):
-            co_change_counts[(file_a, file_b)] += 1
+            pair = (file_a, file_b)
+            co_change_counts[pair] += 1
+            if commit.sha:
+                samples = recent_shared_commits[pair]
+                if len(samples) < MAX_COUPLING_SAMPLE_COMMITS and commit.sha not in samples:
+                    samples.append(commit.sha)
 
     included: list[TemporalCoupling] = []
     dropped_deleted_partners = 0
@@ -66,6 +73,7 @@ def analyze_temporal_coupling(  # [3b] Find co-changing files
             co_change_count=co_changes,
             commits_a=commit_counts[file_a],
             commits_b=commit_counts[file_b],
+            recent_shared_commits=recent_shared_commits[(file_a, file_b)],
         )
         if (
             coupling.coupling_ratio < policy.min_ratio

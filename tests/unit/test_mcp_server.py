@@ -46,6 +46,7 @@ def _result() -> AnalysisResult:
                         file_revisions=10,
                         coupled_file_revisions=10,
                         rate_lower_bound=0.49,
+                        recent_shared_commits=["abc1234", "def5678"],
                     )
                 ],
                 build_failures=2,
@@ -152,6 +153,7 @@ class TestMcpTools:
                 "file_revisions": 10,
                 "coupled_file_revisions": 10,
                 "rate_lower_bound": 0.49,
+                "recent_shared_commits": ["abc1234", "def5678"],
                 "rate_to_partner": 0.8,
             }
         ]

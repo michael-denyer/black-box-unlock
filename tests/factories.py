@@ -9,6 +9,7 @@ from black_box_unlock.git.log import Commit, CommitFile
 def make_commit(
     paths: list[str] | None = None,
     *,
+    sha: str = "",
     timestamp: str = "2026-01-01T00:00:00+00:00",
     author_email: str = "a@x.com",
     message: str = "feat: x",
@@ -24,7 +25,7 @@ def make_commit(
     else:
         file_models = [CommitFile(path=p) for p in (paths or [])]
     return Commit(
-        timestamp=timestamp, author_email=author_email, message=message, files=file_models
+        sha=sha, timestamp=timestamp, author_email=author_email, message=message, files=file_models
     )
 
 

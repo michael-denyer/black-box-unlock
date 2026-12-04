@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Supporting commit SHAs (`recent_shared_commits`, up to 3 most-recent shared
+  commits) on `TemporalCoupling`, `CouplingInfo`, and `review_change`'s
+  `CouplingEvidence`, populated directly from git log `%H` with zero extra git
+  invocations so agents can verify *why* two files co-change via `git show`.
+- `Commit.sha` populated by `fetch_git_history` (defaults to `""` for synthetic
+  or legacy fixtures).
+- `TestGapEvidence.related_test_paths` listing concrete untouched test files
+  linked to uncovered changed source files.
+
+### Changed
+
+- `review_change`'s `add_or_update_tests` rule now tracks per-file test
+  coverage: modifying one test file no longer suppresses the warning for other
+  changed source files that have concrete untouched related tests (via
+  historical test coupling or directory-aligned repository test naming), while
+  avoiding false positives on source files with no dedicated test file.
+
 ## [2.2.0] - 2026-12-04
 
 ### Added

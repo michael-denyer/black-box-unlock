@@ -1,14 +1,13 @@
 """Per-function churn for one file via git patch parsing (Tornhill's X-Ray).
 
-Engine: one `git log --follow -p -U0` pass with git's built-in language diff drivers
-injected via a temp core.attributesFile (an in-repo .gitattributes still wins).
-For .py files, each revision's content is fetched and hunks are attributed to
-exact ast spans (indentation fallback on SyntaxError); other languages use the
-hunk-header function name, which git truncates at ~80 bytes.
+Engine: one `git log --follow -p -U0` pass plus one batched `git cat-file --batch`
+blob fetch. For languages in ``SPAN_LANGUAGES`` (Python AST + 17 brace/indent
+extensions), hunks are attributed to exact function spans (cached by blob OID);
+other supported extensions use git's built-in language diff drivers (injected via
+a temp ``core.attributesFile`` only when needed) and report ``complexity=None``.
 """
 
 import re
-import subprocess
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -17,7 +16,6 @@ from pathlib import Path
 from loguru import logger
 
 from ..complexity import indentation_complexity_lines
-from ..core.exceptions import GitToolNotFoundError, NotAGitRepoError
 from ..core.models import FileXRay, FunctionChurn, FunctionCoupling
 from ..spans import (
     SPAN_LANGUAGES,
@@ -27,20 +25,10 @@ from ..spans import (
     span_at,
     spans_for_language,
 )
-from .run import run_git
+from .run import batch_cat_file, run_git
 
 # Pairs sharing fewer commits than this are noise within a recency window.
 MIN_SHARED_REVISIONS = 2
-
-# git's stderr when a path simply did not exist at a revision (the normal
-# deletion case) — distinct from a real failure we must surface. git picks
-# between the two by whether the path currently exists on disk, so both are
-# legitimate absence signals and must stay silent. Caveat: a corrupt/missing
-# *tree* object also yields "exists on disk, but not in", so that rare
-# corruption is indistinguishable here and degrades silently (git log -p runs
-# first and would usually surface it); blob corruption says "bad object" and is
-# logged. Narrowing these markers would spuriously warn on real deletions.
-_ABSENT_PATH_MARKERS = ("does not exist in", "exists on disk, but not in")
 
 UNSUPPORTED_LANGUAGE = "unsupported language"
 
@@ -93,19 +81,6 @@ DIFF_DRIVERS = {
     ".f90": "fortran",
     ".pas": "pascal",
     ".scm": "scheme",
-}
-
-# POSIX ERE xfuncname patterns for drivers git's userdiff.c does not bundle.
-_CUSTOM_XFUNCNAME = {
-    "javascript": (
-        "^[ \t]*("
-        "(export[ \t]+(default[ \t]+)?)?(async[ \t]+)?function[ \t*]+[A-Za-z_$][A-Za-z0-9_$]*|"
-        "(export[ \t]+(default[ \t]+)?)?(abstract[ \t]+)?class[ \t]+[A-Za-z_$][A-Za-z0-9_$]*|"
-        "(export[ \t]+)?(const|let|var)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=[ \t]*(async[ \t]+)?(\\([^)]*\\)|[A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=>|"
-        "(export[ \t]+)?(const|let|var)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=[ \t]*(async[ \t]+)?function[ \t*(]|"
-        "(public|private|protected|static|readonly|async|get|set)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*\\([^)]*\\)[^{;]*\\{"
-        ").*$"
-    ),
 }
 
 
@@ -252,42 +227,40 @@ def _git_patch_log(
     *,
     extra_paths: list[str] | None = None,
     rev: str | None = None,
+    use_diff_drivers: bool = True,
 ) -> str:
-    """Run one `git log -p -U0` pass with diff drivers injected.
+    """Run one `git log -p -U0` pass, injecting built-in diff drivers only when needed.
 
     When ``extra_paths`` is None, runs ``--follow`` on ``file_path`` (50%
     similarity rename tracking). When ``extra_paths`` is provided, queries
     ``[file_path, *extra_paths]`` without ``--follow`` in ``--topo-order`` so
     sibling-branch edits on renamed paths merged into HEAD are recovered.
     """
+    args = ["log", f"--since={days} days ago"]
+    if extra_paths:
+        args.append("--topo-order")
+    else:
+        args.append("--follow")
+    args += [
+        "-p",
+        "-U0",
+        f"--pretty=format:{_PRETTY_FORMAT}",
+        *([rev] if rev is not None else []),
+        "--",
+        file_path,
+        *(extra_paths or []),
+    ]
+    if not use_diff_drivers:
+        return run_git(repo_path, args, tolerate_unborn=True)
+
     attrs = tempfile.NamedTemporaryFile("w", suffix=".gitattributes", delete=False)
     attrs.write(_attributes_content())
     attrs.close()
     try:
-        args = ["log", f"--since={days} days ago"]
-        if extra_paths:
-            args.append("--topo-order")
-        else:
-            args.append("--follow")
-        args += [
-            "-p",
-            "-U0",
-            f"--pretty=format:{_PRETTY_FORMAT}",
-            *([rev] if rev is not None else []),
-            "--",
-            file_path,
-            *(extra_paths or []),
-        ]
         return run_git(
             repo_path,
             args,
-            config=[
-                f"core.attributesFile={attrs.name}",
-                *(
-                    f"diff.{driver}.xfuncname={pattern}"
-                    for driver, pattern in _CUSTOM_XFUNCNAME.items()
-                ),
-            ],
+            config=[f"core.attributesFile={attrs.name}"],
             tolerate_unborn=True,
         )
     finally:
@@ -301,6 +274,7 @@ def _recover_merged_rename_commits(
     raw_follow: list[CommitPatch],
     *,
     rev: str | None = None,
+    use_diff_drivers: bool = True,
 ) -> list[CommitPatch]:
     """Recover sibling-branch commits on former paths that `git log --follow` skips across merges."""
     rename_sha_by_old: dict[str, str] = {}
@@ -313,7 +287,14 @@ def _recover_merged_rename_commits(
     creation_sha = next((c.sha for c in raw_follow if c.created), None)
     follow_shas = {c.sha for c in raw_follow}
     multi_raw = _parse_patch_log_raw(
-        _git_patch_log(repo_path, file_path, days, extra_paths=sorted(rename_sha_by_old), rev=rev)
+        _git_patch_log(
+            repo_path,
+            file_path,
+            days,
+            extra_paths=sorted(rename_sha_by_old),
+            rev=rev,
+            use_diff_drivers=use_diff_drivers,
+        )
     )
     if creation_sha is not None:
         for i, commit in enumerate(multi_raw):
@@ -352,29 +333,6 @@ def _recover_merged_rename_commits(
     return [*ordered, *keep_by_sha.values()]
 
 
-def _show(repo_path: Path, sha: str, file_path: str) -> str | None:
-    """Return file content at a revision; None if absent there (e.g. deletion commit).
-
-    Routes through run_git so the not-a-repo/git-missing guards and non-ASCII
-    path handling stay uniform. A path that simply did not exist at ``sha`` is
-    the expected case and yields None silently; any other git failure is logged
-    (that revision falls back to coarse hunk-header attribution) and also yields
-    None, so one bad revision never aborts the whole X-Ray.
-    """
-    try:
-        return run_git(repo_path, ["show", f"{sha}:{file_path}"])
-    except (NotAGitRepoError, GitToolNotFoundError, subprocess.CalledProcessError) as e:
-        stderr = getattr(e, "stderr", "") or ""
-        if not any(marker in stderr for marker in _ABSENT_PATH_MARKERS):
-            logger.warning(
-                "git show {}:{} failed; X-Ray attribution degraded for this revision: {}",
-                sha,
-                file_path,
-                stderr.strip() or e,
-            )
-        return None
-
-
 def _spans_for(
     source: str, where: str = "current snapshot", language: str = "python"
 ) -> list[FunctionSpan] | None:
@@ -393,16 +351,6 @@ def _spans_for(
     except RecursionError:
         logger.warning("X-Ray: {} too deeply nested to parse; skipping its spans", where)
         return None
-
-
-def _spans_at(
-    repo_path: Path, rev: str, file_path: str, language: str = "python"
-) -> list[FunctionSpan] | None:
-    """Function spans of the file at a revision; None if absent or unparseable there."""
-    content = _show(repo_path, rev, file_path)
-    if content is None:
-        return None
-    return _spans_for(content, f"{rev}:{file_path}", language=language)
 
 
 def _function_coupling(
@@ -449,9 +397,11 @@ def xray_file(
     Ranks the file's functions by revisions x current indentation complexity
     and reports function pairs that change together (internal coupling).
     Files whose extension has no diff driver return no functions and a
-    ``skipped`` reason instead of guessed names.
-    Python files get exact ast attribution per revision; other languages use
-    git hunk-header names (complexity 0.0, ranked by revisions).
+    ``skipped`` reason instead of guessed names. Languages in
+    ``SPAN_LANGUAGES`` get exact per-revision span attribution (batched via
+    ``git cat-file --batch`` and cached by blob OID); other supported
+    extensions use git hunk-header names with ``complexity=None`` and
+    ``score_unavailable_reason``.
     X-Ray reads only this file's history, so bulk commits that touch it count
     as revisions here even though repository-wide signals exclude them.
 
@@ -459,7 +409,8 @@ def xray_file(
         NotAGitRepoError: If repo_path is not a git repository.
         GitToolNotFoundError: If the git binary is not installed.
     """
-    if Path(file_path).suffix.lower() not in DIFF_DRIVERS:
+    suffix = Path(file_path).suffix.lower()
+    if suffix not in DIFF_DRIVERS:
         return FileXRay(
             path=file_path,
             days=days,
@@ -468,13 +419,51 @@ def xray_file(
             functions=[],
             skipped=UNSUPPORTED_LANGUAGE,
         )
+    span_language = SPAN_LANGUAGES.get(suffix)
+    use_diff_drivers = span_language is None
     raw_follow = _until_creation(
-        _parse_patch_log_raw(_git_patch_log(repo_path, file_path, days, rev=rev))
+        _parse_patch_log_raw(
+            _git_patch_log(
+                repo_path,
+                file_path,
+                days,
+                rev=rev,
+                use_diff_drivers=use_diff_drivers,
+            )
+        )
     )
-    commits = _recover_merged_rename_commits(repo_path, file_path, days, raw_follow, rev=rev)
+    commits = _recover_merged_rename_commits(
+        repo_path,
+        file_path,
+        days,
+        raw_follow,
+        rev=rev,
+        use_diff_drivers=use_diff_drivers,
+    )
     cap_hit = len(commits) > rev_cap
     commits = commits[:rev_cap]  # git log emits newest first
-    span_language = SPAN_LANGUAGES.get(Path(file_path).suffix.lower())
+
+    target_rev = rev or "HEAD"
+    head_spec = f"{target_rev}:{file_path}"
+    blobs: dict[str, tuple[str, str]] = {}
+    spans_by_oid: dict[str, list[FunctionSpan] | None] = {}
+    if span_language is not None and commits:
+        specs: list[str] = [head_spec]
+        for commit in commits:
+            specs.append(f"{commit.sha}:{commit.new_path or file_path}")
+            if any(h.old_count for h in commit.hunks):
+                specs.append(f"{commit.sha}^:{commit.old_path or file_path}")
+        blobs = batch_cat_file(repo_path, specs)
+
+    def _cached_spans(spec: str) -> list[FunctionSpan] | None:
+        assert span_language is not None
+        blob = blobs.get(spec)
+        if blob is None:
+            return None
+        oid, content = blob
+        if oid not in spans_by_oid:
+            spans_by_oid[oid] = _spans_for(content, spec, language=span_language)
+        return spans_by_oid[oid]
 
     tallies: dict[str, list[int]] = defaultdict(lambda: [0, 0])  # name -> [added, deleted]
     touched: dict[str, set[str]] = defaultdict(set)  # name -> commit shas
@@ -482,24 +471,24 @@ def xray_file(
         new_spans: list[FunctionSpan] | None = None
         old_spans: list[FunctionSpan] | None = None
         if span_language is not None:
-            new_spans = _spans_at(
-                repo_path, commit.sha, commit.new_path or file_path, language=span_language
-            )
+            new_spans = _cached_spans(f"{commit.sha}:{commit.new_path or file_path}")
             if any(h.old_count for h in commit.hunks):
-                old_spans = _spans_at(
-                    repo_path,
-                    f"{commit.sha}^",
-                    commit.old_path or file_path,
-                    language=span_language,
-                )
+                old_spans = _cached_spans(f"{commit.sha}^:{commit.old_path or file_path}")
         for hunk in commit.hunks:
             for name, (added, deleted) in _attribute_hunk(hunk, new_spans, old_spans).items():
                 tallies[name][0] += added
                 tallies[name][1] += deleted
                 touched[name].add(commit.sha)
 
+    head_blob = blobs.get(head_spec)
+    head_content = head_blob[1] if head_blob is not None else None
+    head_spans = _cached_spans(head_spec) if (span_language is not None and head_blob) else None
     functions = _build_functions(
-        repo_path, file_path, span_language is not None, tallies, touched, rev=rev
+        head_content,
+        head_spans,
+        span_language is not None,
+        tallies,
+        touched,
     )
     functions.sort(key=lambda f: (-(f.hotspot_score or 0.0), -f.revisions, f.name))
     coupling = _function_coupling(touched, {f.name for f in functions}, min_coupling)
@@ -514,13 +503,11 @@ def xray_file(
 
 
 def _build_functions(
-    repo_path: Path,
-    file_path: str,
+    head_content: str | None,
+    spans: list[FunctionSpan] | None,
     has_spans: bool,
     tallies: dict[str, list[int]],
     touched: dict[str, set[str]],
-    *,
-    rev: str | None = None,
 ) -> list[FunctionChurn]:
     """Join churn tallies onto the current snapshot's spans or pass through header-only names."""
     if not has_spans:
@@ -535,13 +522,9 @@ def _build_functions(
             )
             for name, (added, deleted) in tallies.items()
         ]
-    # Read the committed snapshot used for history, including a symlink as its Git blob.
-    content = _show(repo_path, rev or "HEAD", file_path)
-    if content is None:
+    if head_content is None:
         return []
-    lines = content.splitlines()
-    language = SPAN_LANGUAGES.get(Path(file_path).suffix.lower(), "python")
-    spans = _spans_for(content, language=language)
+    lines = head_content.splitlines()
     if spans is None:
         return [
             FunctionChurn(

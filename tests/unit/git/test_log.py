@@ -119,6 +119,21 @@ class TestRenameFollowing:
 
         assert _paths(_parse_log_output(log))[1] == [("b.py", ["a.py"]), ("c.py", ["b.py"])]
 
+    def test_duplicate_paths_in_one_commit_merge_line_counts(self):
+        """Duplicate resolved entries in one commit sum lines added/deleted in O(1) dict lookup."""
+        log = _record(1, "4\t1\tsrc/a.py", "6\t2\tsrc/a.py")
+        commits = _parse_log_output(log)
+        assert len(commits) == 1
+        assert len(commits[0].files) == 1
+        assert commits[0].files[0] == CommitFile(path="src/a.py", added_lines=10, deleted_lines=3)
+
+    def test_history_without_renames_skips_dag_resolution(self):
+        """Fast path bypasses _resolve_dag_names when neither aliases nor renames are present."""
+        with patch("black_box_unlock.git.log._resolve_dag_names") as resolve_mock:
+            commits = _parse_log_output(SAMPLE_LOG)
+        resolve_mock.assert_not_called()
+        assert len(commits) == 2
+
     def test_follows_a_real_git_mv(self, tmp_path):
         repo = tmp_path / "repo"
         repo.mkdir()

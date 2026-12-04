@@ -1,12 +1,13 @@
 """Integration tests for xray_file against a real synthetic repository."""
 
 import subprocess
+from unittest.mock import patch
 
 import pytest
-from loguru import logger
 
 from black_box_unlock.core.exceptions import NotAGitRepoError
-from black_box_unlock.git.xray import _show, xray_file
+from black_box_unlock.git.run import batch_cat_file
+from black_box_unlock.git.xray import xray_file
 
 ALPHA_V1 = "def alpha():\n    return 1\n\n\ndef beta():\n    return 2\n"
 ALPHA_V2 = "def alpha():\n    x = 1\n    return x\n\n\ndef beta():\n    return 2\n"
@@ -84,27 +85,26 @@ class TestShow:
         )
         return out.stdout.strip()
 
-    def test_absent_path_returns_none_without_warning(self, xray_repo):
-        """A path missing at the revision (e.g. deletion commit) is the normal case: silent None."""
-        messages: list[str] = []
-        sink = logger.add(messages.append, level="WARNING")
-        try:
-            assert _show(xray_repo, self._head(xray_repo), "never_existed.py") is None
-        finally:
-            logger.remove(sink)
-        assert messages == []
+    def test_absent_and_invalid_specs_are_omitted_by_batch_cat_file(self, xray_repo):
+        """Missing paths and invalid revisions are cleanly omitted by batch_cat_file."""
+        head = self._head(xray_repo)
+        blobs = batch_cat_file(
+            xray_repo,
+            [f"{head}:mod.py", f"{head}:never_existed.py", "zzzzzz:mod.py"],
+        )
+        assert f"{head}:mod.py" in blobs
+        assert f"{head}:never_existed.py" not in blobs
+        assert "zzzzzz:mod.py" not in blobs
 
-    def test_unexpected_git_error_returns_none_and_logs(self, xray_repo):
-        """An unexpected git failure (bad revision, not path-absence) is logged, still None."""
-        messages: list[str] = []
-        sink = logger.add(messages.append, level="WARNING")
-        try:
-            # An invalid object name yields "fatal: invalid object name" — not a
-            # path-absence message, so it must surface as a warning.
-            assert _show(xray_repo, "zzzzzz", "mod.py") is None
-        finally:
-            logger.remove(sink)
-        assert any("mod.py" in m for m in messages)
+    def test_xray_batches_snapshot_reads_in_one_cat_file_call(self, xray_repo):
+        """xray_file fetches revision blobs in one batch_cat_file call instead of N git show calls."""
+        with patch("black_box_unlock.git.xray.batch_cat_file", wraps=batch_cat_file) as batch_spy:
+            result = xray_file(xray_repo, "mod.py", days=365)
+
+        assert result.revisions_analyzed == 4
+        assert batch_spy.call_count == 1
+        specs = batch_spy.call_args.args[1]
+        assert len(specs) >= 4
 
 
 class TestXrayCoupling:

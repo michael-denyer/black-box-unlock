@@ -3,6 +3,7 @@
 import json
 import subprocess
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,6 +15,7 @@ from .models import CIAnalysis, WorkflowJob, WorkflowRun
 GH_TIMEOUT_SECONDS = 60
 MAX_PAGES = 10
 MAX_BASELINE_JOB_FETCHES = 50
+MAX_JOB_FETCH_WORKERS = 6
 
 
 def _gh_api_pages(
@@ -144,17 +146,20 @@ def observe_steps(jobs: list[WorkflowJob]) -> list[FlakyStepStats]:
     observations: list[FlakyStepStats] = []
     now = datetime.now(timezone.utc)
     for (job_name, step_name), history in histories.items():
-        attempts = sorted(history.attempts)
+        attempts = history.attempts
         failures = sum(1 for _, conclusion in attempts if conclusion == "failure")
-        flaky_count = sum(
-            1
-            for index, (attempt, conclusion) in enumerate(attempts)
-            if conclusion == "failure"
-            and any(
-                later_conclusion == "success"
-                for later_attempt, later_conclusion in attempts[index + 1 :]
-                if later_attempt > attempt
+        max_success_attempt = max(
+            (attempt for attempt, conclusion in attempts if conclusion == "success"),
+            default=None,
+        )
+        flaky_count = (
+            sum(
+                1
+                for attempt, conclusion in attempts
+                if conclusion == "failure" and attempt < max_success_attempt
             )
+            if max_success_attempt is not None
+            else 0
         )
         observations.append(
             FlakyStepStats(
@@ -228,6 +233,33 @@ def _error_message(context: str, error: Exception) -> str:
     return f"{context}: {_error_detail(error)}"
 
 
+def _fetch_jobs_batch(
+    runs: list[WorkflowRun],
+    repo_path: Path,
+) -> list[tuple[WorkflowRun, list[WorkflowJob] | None, Exception | None]]:
+    """Fetch jobs for multiple workflow runs concurrently while preserving input order."""
+    if not runs:
+        return []
+    if len(runs) == 1:
+        run = runs[0]
+        try:
+            return [(run, fetch_jobs_for_run(run.run_id, repo_path=repo_path), None)]
+        except Exception as error:
+            return [(run, None, error)]
+
+    def _fetch_one(
+        run: WorkflowRun,
+    ) -> tuple[WorkflowRun, list[WorkflowJob] | None, Exception | None]:
+        try:
+            return run, fetch_jobs_for_run(run.run_id, repo_path=repo_path), None
+        except Exception as error:
+            return run, None, error
+
+    workers = min(MAX_JOB_FETCH_WORKERS, len(runs))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_fetch_one, runs))
+
+
 def collect_ci_signals(
     repo_path: Path = Path("."), limit: int = 100, days: int | None = None
 ) -> CIAnalysis:
@@ -257,15 +289,25 @@ def collect_ci_signals(
     errors: list[str] = []
     if truncated:
         errors.append(f"run list truncated at {MAX_PAGES * limit} runs; older runs not examined")
+
+    files_by_sha: dict[str, tuple[list[str] | None, Exception | None]] = {}
     for run in runs:
         failure_conclusion = run.failure_conclusion
         if failure_conclusion is not None:
-            implicated_paths: list[str] = []
-            try:
-                implicated_paths = get_files_changed(run.commit_sha, repo_path=repo_path)
+            cached = files_by_sha.get(run.commit_sha)
+            if cached is None:
+                try:
+                    cached = (get_files_changed(run.commit_sha, repo_path=repo_path), None)
+                except Exception as error:
+                    cached = (None, error)
+                files_by_sha[run.commit_sha] = cached
+            paths_or_none, sha_error = cached
+            if sha_error is not None:
+                errors.append(_error_message(f"files for run {run.run_id}", sha_error))
+                implicated_paths: list[str] = []
+            else:
+                implicated_paths = paths_or_none or []
                 file_failures.update(implicated_paths)
-            except Exception as error:
-                errors.append(_error_message(f"files for run {run.run_id}", error))
             failed_runs.append(
                 FailedWorkflowRun(
                     run_id=run.run_id,
@@ -277,16 +319,16 @@ def collect_ci_signals(
                     implicated_paths=implicated_paths,
                 )
             )
-        if run.run_attempt > 1:
-            try:
-                jobs = fetch_jobs_for_run(run.run_id, repo_path=repo_path)
-            except Exception as error:
-                errors.append(_error_message(f"jobs for run {run.run_id}", error))
-            else:
-                observed = observe_steps(jobs)
-                flaky_observations.extend(observed)
-                if any(step.flaky_runs for step in observed):
-                    flaky_workflows.add(run.workflow_name)
+
+    retried_runs = [run for run in runs if run.run_attempt > 1]
+    for run, jobs, error in _fetch_jobs_batch(retried_runs, repo_path):
+        if error is not None:
+            errors.append(_error_message(f"jobs for run {run.run_id}", error))
+        elif jobs is not None:
+            observed = observe_steps(jobs)
+            flaky_observations.extend(observed)
+            if any(step.flaky_runs for step in observed):
+                flaky_workflows.add(run.workflow_name)
 
     if flaky_workflows:
         baseline_runs = [
@@ -296,12 +338,10 @@ def collect_ci_signals(
             and run.workflow_name in flaky_workflows
             and run.conclusion in ("success", "failure", "timed_out")
         ][:MAX_BASELINE_JOB_FETCHES]
-        for run in baseline_runs:
-            try:
-                jobs = fetch_jobs_for_run(run.run_id, repo_path=repo_path)
-            except Exception as error:
+        for run, jobs, error in _fetch_jobs_batch(baseline_runs, repo_path):
+            if error is not None:
                 errors.append(_error_message(f"jobs for run {run.run_id}", error))
-            else:
+            elif jobs is not None:
                 flaky_observations.extend(observe_steps(jobs))
 
     state = SignalState.partial if errors else SignalState.available

@@ -158,11 +158,19 @@ class TestMcpTools:
             }
         ]
 
-    def test_get_ci_failures_only_nonzero(self, mock_analysis):
-        mock_analysis.return_value = _result()
+    @patch("black_box_unlock.mcp_server.head_oid", return_value="a" * 40)
+    @patch("black_box_unlock.mcp_server.collect_ci_signals")
+    def test_get_ci_failures_only_nonzero(self, mock_ci, _mock_oid, mock_analysis):
+        from black_box_unlock.cicd.models import CIAnalysis
+
+        mock_ci.return_value = CIAnalysis(
+            status=SignalStatus(state=SignalState.available),
+            file_failures={"src/auth.py": 2, "src/util.py": 0},
+        )
 
         failures = mcp_server.get_ci_failures(repo_path=".")
 
+        mock_analysis.assert_not_called()
         assert failures.pop("provenance")["head_oid"] == "a" * 40
         assert failures == {
             "status": "available",
@@ -171,23 +179,30 @@ class TestMcpTools:
             "runs": [],
         }
 
-    def test_get_ci_failures_keeps_actionable_run_details(self, mock_analysis):
-        result = _result()
-        result.failed_ci_runs = [
-            FailedWorkflowRun(
-                run_id=42,
-                workflow_name="CI",
-                run_url="https://github.com/example/repo/actions/runs/42",
-                commit_sha="abc123",
-                conclusion="failure",
-                created_at=datetime(2026, 6, 12),
-                implicated_paths=["src/auth.py"],
-            )
-        ]
-        mock_analysis.return_value = result
+    @patch("black_box_unlock.mcp_server.head_oid", return_value="a" * 40)
+    @patch("black_box_unlock.mcp_server.collect_ci_signals")
+    def test_get_ci_failures_keeps_actionable_run_details(self, mock_ci, _mock_oid, mock_analysis):
+        from black_box_unlock.cicd.models import CIAnalysis
+
+        mock_ci.return_value = CIAnalysis(
+            status=SignalStatus(state=SignalState.available),
+            file_failures={"src/auth.py": 1},
+            failed_runs=[
+                FailedWorkflowRun(
+                    run_id=42,
+                    workflow_name="CI",
+                    run_url="https://github.com/example/repo/actions/runs/42",
+                    commit_sha="abc123",
+                    conclusion="failure",
+                    created_at=datetime(2026, 6, 12),
+                    implicated_paths=["src/auth.py"],
+                )
+            ],
+        )
 
         failures = mcp_server.get_ci_failures(repo_path=".")
 
+        mock_analysis.assert_not_called()
         assert failures["runs"][0] == {
             "run_id": 42,
             "workflow_name": "CI",
@@ -199,11 +214,16 @@ class TestMcpTools:
             "attribution": "changed_in_failed_commit",
         }
 
-    def test_get_flaky_steps_reports_signal_status(self, mock_analysis):
-        mock_analysis.return_value = _result()
+    @patch("black_box_unlock.mcp_server.head_oid", return_value="a" * 40)
+    @patch("black_box_unlock.mcp_server.collect_ci_signals")
+    def test_get_flaky_steps_reports_signal_status(self, mock_ci, _mock_oid, mock_analysis):
+        from black_box_unlock.cicd.models import CIAnalysis
+
+        mock_ci.return_value = CIAnalysis(status=SignalStatus(state=SignalState.available))
 
         flaky = mcp_server.get_flaky_steps(repo_path=".")
 
+        mock_analysis.assert_not_called()
         assert flaky.pop("provenance")["head_oid"] == "a" * 40
         assert flaky == {
             "status": "available",

@@ -24,6 +24,7 @@ from pydantic import ValidationError
 
 from . import __version__
 from .analysis import build_provenance, run_analysis
+from .cicd.github_actions import collect_ci_signals
 from .config import CONFIG_FILE_NAME
 from .core.exceptions import BlackBoxUnlockError, NotAGitRepoError
 from .core.models import AnalysisResult, FileForensics
@@ -280,16 +281,6 @@ def get_repo_overview(
     if not ranked_files and roles is None:
         ranked_files = result.files
 
-    couplings = sorted(
-        result.couplings,
-        key=lambda c: (
-            -c.ratio_lower_bound,
-            -c.co_change_count,
-            -c.coupling_ratio,
-            c.file_a,
-            c.file_b,
-        ),
-    )
     diffuse = [
         {
             "path": f.path,
@@ -307,7 +298,7 @@ def get_repo_overview(
         "repo": result.repo,
         "summary": result.summary.model_dump(mode="json"),
         "hotspots": [_file_dict(f, include_coupling=False) for f in ranked_files[:top_n]],
-        "top_couplings": [c.model_dump(mode="json") for c in couplings[: top_n * 2]],
+        "top_couplings": [c.model_dump(mode="json") for c in result.couplings[: top_n * 2]],
         "diffuse_ownership": diffuse,
         "ci_status": result.ci_status.model_dump(mode="json"),
         "provenance": _provenance(result),
@@ -429,16 +420,19 @@ def get_ci_failures(repo_path: str = ".") -> dict[str, Any]:
     Changed paths are correlated with the failed run, not proven causal.
     The result has a ``provenance`` object.
     """
-    # days=30: canonical window for cache reuse; CI runs are bounded to the same window
-    result = _analysis(repo_path, 30, include_ci=True)
-    failing = [f for f in result.files if f.build_failures > 0]
-    failing.sort(key=lambda f: f.build_failures, reverse=True)
+    root = resolve_repo_root(Path(repo_path)).resolve()
+    ci = collect_ci_signals(repo_path=root, limit=100, days=30)
+    failing = sorted(
+        ((path, count) for path, count in ci.file_failures.items() if count > 0),
+        key=lambda item: (-item[1], item[0]),
+    )
+    provenance = build_provenance(root, 30, True, oid=head_oid(root))
     return {
-        "status": result.ci_status.state.value,
-        "errors": result.ci_status.errors,
-        "files": [{"path": f.path, "build_failures": f.build_failures} for f in failing],
-        "runs": [run.model_dump(mode="json") for run in result.failed_ci_runs],
-        "provenance": _provenance(result),
+        "status": ci.status.state.value,
+        "errors": ci.status.errors,
+        "files": [{"path": path, "build_failures": count} for path, count in failing],
+        "runs": [run.model_dump(mode="json") for run in ci.failed_runs],
+        "provenance": provenance.model_dump(mode="json"),
     }
 
 
@@ -449,13 +443,14 @@ def get_flaky_steps(repo_path: str = ".") -> dict[str, Any]:
     Scans workflow runs created in the last 30 days (at most 10 pages of 100).
     The result has a ``provenance`` object.
     """
-    # days=30: canonical window for cache reuse; CI runs are bounded to the same window
-    result = _analysis(repo_path, 30, include_ci=True)
+    root = resolve_repo_root(Path(repo_path)).resolve()
+    ci = collect_ci_signals(repo_path=root, limit=100, days=30)
+    provenance = build_provenance(root, 30, True, oid=head_oid(root))
     return {
-        "status": result.ci_status.state.value,
-        "errors": result.ci_status.errors,
-        "steps": [s.model_dump(mode="json") for s in result.flaky_steps],
-        "provenance": _provenance(result),
+        "status": ci.status.state.value,
+        "errors": ci.status.errors,
+        "steps": [s.model_dump(mode="json") for s in ci.flaky_steps],
+        "provenance": provenance.model_dump(mode="json"),
     }
 
 

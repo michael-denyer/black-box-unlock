@@ -952,14 +952,15 @@ class TestWave3Hooks:
         )
         (repo / "a.py").write_text("a = 99\n")
 
-        # 1) Non-commit command fast-paths with empty output
-        noop = runner.invoke(
-            app,
-            ["review-change-hook", "--repo", str(repo)],
-            input=json.dumps({"tool_input": {"command": "pytest -q"}}),
-        )
-        assert noop.exit_code == 0
-        assert noop.stdout == ""
+        # 1) Non-commit command and quoted echo fast-path with empty output
+        for cmd in ("pytest -q", 'echo "git commit -m hi"'):
+            noop = runner.invoke(
+                app,
+                ["review-change-hook", "--repo", str(repo)],
+                input=json.dumps({"tool_input": {"command": cmd}}),
+            )
+            assert noop.exit_code == 0
+            assert noop.stdout == ""
 
         # 2) Inline `git add && git commit` reviews working tree offline (despite include_ci=true)
         advisory = runner.invoke(

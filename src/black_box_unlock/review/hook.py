@@ -1,6 +1,5 @@
 """Claude Code PreToolUse adapter for offline change review before commit or PR creation."""
 
-import re
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -24,12 +23,11 @@ from .run import run_change_review
 
 HookTrigger = Literal["commit", "pr"]
 
-_GIT_COMMIT_RE = re.compile(r"(?:^|[;&|]\s*|\s)git(?:\s+-\S+(?:\s+\S+)?)*\s+commit\b")
-_GIT_ADD_RE = re.compile(r"(?:^|[;&|]\s*|\s)git(?:\s+-\S+(?:\s+\S+)?)*\s+add\b")
-_GH_PR_CREATE_RE = re.compile(r"(?:^|[;&|]\s*|\s)gh\s+pr\s+create\b")
-_DRY_RUN_OR_HELP_RE = re.compile(r"(?:^|\s)(?:--help|-h|--dry-run)(?=\s|$)")
-_COMMIT_ALL_FLAG_RE = re.compile(r"(?:^|\s)(?:--all|-[a-zA-Z]*a[a-zA-Z]*)(?=\s|$)")
-_PR_BASE_RE = re.compile(r"(?:--base(?:=|\s+)|-B\s+)([^\s;&|]+)")
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n"})
+_GIT_VALUE_FLAGS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+)
+_DRY_RUN_OR_HELP_FLAGS = frozenset({"--help", "-h", "--dry-run"})
 
 
 @dataclass(frozen=True)
@@ -45,27 +43,93 @@ class ReviewHookOutcome:
     triggered_kinds: tuple[ActionKind, ...]
 
 
+def _split_command_segments(command: str) -> list[list[str]]:
+    """Split a shell command into linear token segments without regex backtracking."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = command.split()
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if token in _SHELL_SEPARATORS:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _git_subcommand(tokens: list[str]) -> tuple[str | None, list[str]]:
+    """Return (subcommand, remaining_tokens) for a segment starting with ``git``."""
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _GIT_VALUE_FLAGS:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return token, tokens[index + 1 :]
+    return None, []
+
+
+def _extract_pr_base(args: list[str]) -> str | None:
+    for index, token in enumerate(args):
+        if token in {"--base", "-B"} and index + 1 < len(args):
+            return args[index + 1]
+        if token.startswith("--base="):
+            value = token.split("=", 1)[1]
+            return value or None
+    return None
+
+
+def _has_commit_all_flag(args: list[str]) -> bool:
+    for token in args:
+        if token == "--":
+            break
+        if token == "--all":
+            return True
+        if token.startswith("-") and not token.startswith("--") and "a" in token[1:]:
+            return True
+    return False
+
+
 def detect_bash_trigger(command: str) -> BashReviewTrigger | None:
     """Detect whether a Bash command is creating a git commit or GitHub PR."""
     stripped = command.strip()
-    if not stripped or _DRY_RUN_OR_HELP_RE.search(stripped):
+    if not stripped:
         return None
-    if _GH_PR_CREATE_RE.search(stripped):
-        base_match = _PR_BASE_RE.search(stripped)
-        explicit_base: str | None = None
-        if base_match:
-            raw = base_match.group(1)
-            try:
-                explicit_base = shlex.split(raw)[0]
-            except ValueError:
-                explicit_base = raw.strip("'\"")
-        return BashReviewTrigger(kind="pr", explicit_base=explicit_base)
-    if _GIT_COMMIT_RE.search(stripped):
-        commit_tail = _GIT_COMMIT_RE.split(stripped, maxsplit=1)[1]
-        stages_inline = bool(
-            _GIT_ADD_RE.search(stripped) or _COMMIT_ALL_FLAG_RE.search(commit_tail)
-        )
-        return BashReviewTrigger(kind="commit", stages_inline=stages_inline)
+
+    saw_git_add = False
+    for segment in _split_command_segments(stripped):
+        # Skip leading environment assignments (e.g. FOO=1 git commit ...)
+        start = 0
+        while start < len(segment) and "=" in segment[start] and not segment[start].startswith("-"):
+            start += 1
+        cmd = segment[start:]
+        if not cmd:
+            continue
+        if any(token in _DRY_RUN_OR_HELP_FLAGS for token in cmd[1:]):
+            continue
+        if cmd[:3] == ["gh", "pr", "create"]:
+            return BashReviewTrigger(kind="pr", explicit_base=_extract_pr_base(cmd[3:]))
+        if cmd[0] == "git":
+            subcmd, rest = _git_subcommand(cmd)
+            if subcmd == "add":
+                saw_git_add = True
+            elif subcmd == "commit":
+                return BashReviewTrigger(
+                    kind="commit",
+                    stages_inline=saw_git_add or _has_commit_all_flag(rest),
+                )
     return None
 
 

@@ -15,7 +15,8 @@ concurrency:
 
 jobs:
   quality:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -28,17 +29,18 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --all-extras --dev
+        run: uv sync --frozen --all-extras --dev
 
       - name: Run prek checks
-        # Lychee runs in the Ubuntu 24.04 links job below. The branch guard is
+        # Lychee runs in the dedicated links job below. The branch guard is
         # local-only; CI must also validate the post-merge commit on main.
         env:
           SKIP: lychee,no-commit-to-branch
         run: uv run prek run --all-files
 
   links:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -51,18 +53,20 @@ jobs:
         run: uv python install 3.12
 
       - name: Install hook dependencies
-        run: uv sync --only-group dev
+        run: uv sync --frozen --only-group dev
 
       - name: Check Markdown links
         # cargo-binstall queries the GitHub releases API to fetch the lychee
         # binary; unauthenticated calls share one rate limit across runners and
         # fall back to a cargo source build that the hook cannot complete.
+        # The job token is scoped to read-only contents (top-level permissions).
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: uv run prek run lychee --all-files
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -82,7 +86,7 @@ jobs:
         run: uv python install "$PYTHON_VERSION"
 
       - name: Install dependencies
-        run: uv sync --all-extras --dev
+        run: uv sync --frozen --all-extras --dev
 
       - name: Run tests
         run: uv run pytest -v
@@ -90,7 +94,8 @@ jobs:
   dogfood:
     # The tool analyzes its own repository: real-data smoke test for the whole
     # pipeline (git extraction, hotspots, auto X-Ray, JSON integrity).
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -104,7 +109,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --all-extras --dev
+        run: uv sync --frozen --all-extras --dev
 
       - name: bbu analyzes bbu (hotspots + auto X-Ray)
         run: |

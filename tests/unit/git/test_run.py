@@ -2,6 +2,7 @@
 
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -11,10 +12,12 @@ from black_box_unlock.core.exceptions import (
     RepositoryPathError,
 )
 from black_box_unlock.git.run import (
+    batch_cat_file,
     head_oid,
     head_paths,
     read_git_blobs,
     relative_to_repo,
+    run_git,
     run_git_bytes,
     tree_paths,
     validate_git_rev,
@@ -114,13 +117,86 @@ class TestRevisionOptionInjectionGuard:
         with pytest.raises(InvalidRevisionError):
             read_git_blobs(repo, bad_rev, ["src/a.py"])
 
-    def test_tree_and_head_paths_work_with_end_of_options(self, repo):
+    def test_tree_and_head_paths_use_double_dash_without_end_of_options(self, repo):
         _git(repo, "add", ".")
         _git(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "init")
 
-        all_paths, regular_paths = tree_paths(repo, "HEAD")
+        captured_args: list[list[str]] = []
+
+        def spy_run_git(repo_path: Path, args: list[str], **kwargs):
+            captured_args.append(args)
+            return run_git(repo_path, args, **kwargs)
+
+        with patch("black_box_unlock.git.run.run_git", side_effect=spy_run_git):
+            all_paths, regular_paths = tree_paths(repo, "HEAD")
+            listed_head_paths = head_paths(repo, "HEAD")
+
         assert "src/a.py" in all_paths
         assert "link.py" in all_paths
         assert "src/a.py" in regular_paths
         assert "link.py" not in regular_paths
-        assert head_paths(repo, "HEAD") == all_paths
+        assert listed_head_paths == all_paths
+        assert len(captured_args) == 2
+        for args in captured_args:
+            assert args[0] == "ls-tree"
+            assert "--end-of-options" not in args
+            assert args[-2:] == ["HEAD", "--"]
+
+
+class TestNewlineSafeBlobBatching:
+    def test_read_git_blobs_handles_newline_filename_by_batching_oids(self, repo):
+        newline_path = "src/bad\nname.py"
+        (repo / "src" / "bad\nname.py").write_text("bad_content = 1\n")
+        (repo / "src" / "b.py").write_text("b_content = 2\n")
+        _git(repo, "add", ".")
+        _git(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "init")
+
+        captured_specs: list[list[str]] = []
+
+        def spy_batch(repo_path: Path, specs: list[str], **kwargs):
+            captured_specs.append(list(specs))
+            return batch_cat_file(repo_path, specs, **kwargs)
+
+        with patch("black_box_unlock.git.run.batch_cat_file", side_effect=spy_batch):
+            blobs = read_git_blobs(repo, "HEAD", [newline_path, "src/a.py", "src/b.py"])
+
+        assert blobs == {
+            newline_path: "bad_content = 1\n",
+            "src/a.py": "x = 1\n",
+            "src/b.py": "b_content = 2\n",
+        }
+        assert len(captured_specs) == 1
+        assert all(
+            len(spec) in (40, 64) and all(ch in "0123456789abcdef" for ch in spec)
+            for spec in captured_specs[0]
+        )
+
+        # Also verify index reads (rev == "") and head_paths with a newline filename.
+        index_blobs = read_git_blobs(repo, "", [newline_path, "src/b.py"])
+        assert index_blobs == {
+            newline_path: "bad_content = 1\n",
+            "src/b.py": "b_content = 2\n",
+        }
+        assert newline_path in head_paths(repo, "HEAD")
+
+    def test_batch_cat_file_does_not_shift_responses_on_newline_specs(self, repo):
+        newline_path = "src/line1\nline2.py"
+        (repo / "src" / "line1\nline2.py").write_text("newline_file = True\n")
+        (repo / "src" / "b.py").write_text("other = 2\n")
+        _git(repo, "add", ".")
+        _git(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "init")
+
+        blobs = batch_cat_file(
+            repo,
+            [
+                f"HEAD:{newline_path}",
+                "HEAD:src/a.py\nHEAD:src/b.py",
+                "HEAD:src/a.py",
+                "HEAD:src/b.py",
+            ],
+        )
+
+        assert blobs[f"HEAD:{newline_path}"][1] == "newline_file = True\n"
+        assert "HEAD:src/a.py\nHEAD:src/b.py" not in blobs
+        assert blobs["HEAD:src/a.py"][1] == "x = 1\n"
+        assert blobs["HEAD:src/b.py"][1] == "other = 2\n"

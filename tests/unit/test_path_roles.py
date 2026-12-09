@@ -82,11 +82,32 @@ def test_product_assets_are_source_files(path):
         "a" * (MAX_PATTERN_LENGTH + 1),
         "/".join(["a", "**"] * (MAX_GLOBSTAR_COUNT + 1)),
         "*".join(["a"] * (MAX_WILDCARD_COUNT + 2)),
+        "?" * (MAX_WILDCARD_COUNT + 1),
+        "*".join(["a"] * 6) + "?" * (MAX_WILDCARD_COUNT - 4),
     ],
 )
 def test_invalid_or_unsupported_patterns_fail_at_the_config_boundary(pattern):
     with pytest.raises(ValidationError):
         PathRoleRule(pattern=pattern, role=PathRole.source)
+
+
+def test_question_mark_counts_within_wildcard_budget():
+    rule = PathRoleRule(pattern="?" * MAX_WILDCARD_COUNT, role=PathRole.source)
+
+    assert rule.matches("abcdefgh") is True
+    assert rule.matches("dir/abcdefgh") is True
+    assert rule.matches("abcdefg") is False
+
+
+def test_globstar_collapse_preserves_root_anchoring():
+    anchored = PathRoleRule(pattern="src**/**", role=PathRole.source)
+    assert anchored.matches("src/a.py") is True
+    assert anchored.matches("src_extra/a.py") is True
+    assert anchored.matches("examples/src/a.py") is False
+
+    unanchored = PathRoleRule(pattern="src**", role=PathRole.source)
+    assert unanchored.matches("src/a.py") is True
+    assert unanchored.matches("examples/src/a.py") is True
 
 
 def test_consecutive_globstars_collapse_without_changing_match_behavior():

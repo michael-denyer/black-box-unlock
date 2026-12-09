@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  UV_LOCKED: "1"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -29,7 +32,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --frozen --all-extras --dev
+        run: uv sync --all-extras --dev
 
       - name: Run prek checks
         # Lychee runs in the dedicated links job below. The branch guard is
@@ -53,7 +56,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Install hook dependencies
-        run: uv sync --frozen --only-group dev
+        run: uv sync --only-group dev
 
       - name: Check Markdown links
         # cargo-binstall queries the GitHub releases API to fetch the lychee
@@ -86,7 +89,7 @@ jobs:
         run: uv python install "$PYTHON_VERSION"
 
       - name: Install dependencies
-        run: uv sync --frozen --all-extras --dev
+        run: uv sync --all-extras --dev
 
       - name: Run tests
         run: uv run pytest -v
@@ -109,7 +112,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --frozen --all-extras --dev
+        run: uv sync --all-extras --dev
 
       - name: bbu analyzes bbu (hotspots + auto X-Ray)
         run: |

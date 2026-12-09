@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..core.models import CouplingPolicy
 from .log import Commit, exclude_bulk, fetch_git_history
-from .run import head_paths, tree_paths
+from .run import head_paths, tree_entries
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,7 @@ class HistoryWindow:
     renamed_from: dict[str, list[str]]
     aliases: dict[str, str]
     regular_paths: frozenset[str] | None = None
+    regular_oids: dict[str, str] | None = None
 
 
 def load_history_window(
@@ -61,11 +62,13 @@ def load_history_window(
     commits, ignored = exclude_bulk(full_history, policy.max_changeset_size)
     live_paths: frozenset[str] | None = None
     regular_paths: frozenset[str] | None = None
+    regular_oids: dict[str, str] | None = None
     if policy.require_live_partner and commits:
         if head_paths is not _ORIG_HEAD_PATHS:
             tree_all = head_paths(repo_path, rev or "HEAD")
         else:
-            tree_all, regular_paths = tree_paths(repo_path, rev or "HEAD")
+            tree_all, regular_oids = tree_entries(repo_path, rev or "HEAD")
+            regular_paths = frozenset(regular_oids)
         live_paths = tree_all | ensure_paths | frozenset(aliases.values())
     return HistoryWindow(
         commits=commits,
@@ -74,6 +77,7 @@ def load_history_window(
         renamed_from=renamed_from,
         aliases=_rename_aliases(full_history, renamed_from) | aliases,
         regular_paths=regular_paths,
+        regular_oids=regular_oids,
     )
 
 

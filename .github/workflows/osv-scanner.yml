@@ -19,9 +19,74 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  OSV_SCANNER_IMAGE: ghcr.io/google/osv-scanner:v2.5.1@sha256:8108ae94eadea5a02c9bec6e646909d5b790b44bd62d7f5b7f0b1d6d0ffc7734
+
 jobs:
   scan:
     name: OSV vulnerability scan
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # read uv.lock
+      security-events: write # upload SARIF results to Code Scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run OSV-Scanner
+        id: osv
+        run: |
+          set +e
+          docker run --rm \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            -v "$PWD:/workspace:ro" \
+            -w /workspace \
+            "$OSV_SCANNER_IMAGE" \
+            scan source --lockfile=./uv.lock --format=sarif > results.sarif
+          status=$?
+          set -e
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+            echo "OSV-Scanner failed with exit code $status" >&2
+            exit "$status"
+          fi
+
+      - name: Upload SARIF to Code Scanning
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: results.sarif
+          category: osv-scanner
+
+      - name: Fail if vulnerabilities found
+        if: steps.osv.outputs.status == '1'
+        run: |
+          python3 - <<'PY'
+          import json
+          import sys
+
+          with open("results.sarif", encoding="utf-8") as fh:
+              sarif = json.load(fh)
+          ids = sorted(
+              {
+                  result.get("ruleId", "unknown")
+                  for run in sarif.get("runs") or []
+                  for result in run.get("results") or []
+              }
+          )
+          print(
+              f"OSV-Scanner found vulnerabilities in uv.lock: {', '.join(ids)}",
+              file=sys.stderr,
+          )
+          sys.exit(1)
+          PY
+
+  scan-pr:
+    name: OSV differential PR scan
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -29,10 +94,83 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0 # read base SHA's uv.lock for differential comparison
           persist-credentials: false
 
-      - name: Run OSV-Scanner
-        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
-        with:
-          scan-args: |-
-            --lockfile=./uv.lock
+      - name: Run differential OSV-Scanner
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          base_dir="$(mktemp -d)"
+          chmod 755 "$base_dir"
+          trap 'rm -rf "$base_dir"' EXIT
+
+          run_osv() {
+            local dir="$1"
+            local out="$2"
+            local status=0
+            docker run --rm \
+              --cap-drop=ALL \
+              --security-opt=no-new-privileges \
+              -v "$dir:/workspace:ro" \
+              -w /workspace \
+              "$OSV_SCANNER_IMAGE" \
+              scan source --lockfile=./uv.lock --format=json > "$out" || status=$?
+            if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+              echo "OSV-Scanner failed on $dir with exit code $status" >&2
+              exit "$status"
+            fi
+          }
+
+          if [ -n "$BASE_SHA" ] && git cat-file -e "${BASE_SHA}:uv.lock" 2>/dev/null; then
+            git show "${BASE_SHA}:uv.lock" > "$base_dir/uv.lock"
+            chmod 644 "$base_dir/uv.lock"
+            if cmp -s "$base_dir/uv.lock" ./uv.lock; then
+              echo "uv.lock is unchanged from base (${BASE_SHA}); no new advisories introduced."
+              exit 0
+            fi
+            run_osv "$base_dir" "$base_dir/base.json"
+          else
+            printf '{"results":[]}\n' > "$base_dir/base.json"
+          fi
+
+          run_osv "$PWD" "$base_dir/head.json"
+
+          python3 - "$base_dir/base.json" "$base_dir/head.json" <<'PY'
+          import json
+          import sys
+
+          def load_vulns(path: str) -> dict[tuple[str, str, str], str]:
+              with open(path, encoding="utf-8") as fh:
+                  raw = fh.read().strip()
+              if not raw:
+                  return {}
+              data = json.loads(raw)
+              found: dict[tuple[str, str, str], str] = {}
+              for result in data.get("results") or []:
+                  for pkg_entry in result.get("packages") or []:
+                      pkg = pkg_entry.get("package") or {}
+                      eco = pkg.get("ecosystem", "")
+                      name = pkg.get("name", "")
+                      version = pkg.get("version", "")
+                      for vuln in pkg_entry.get("vulnerabilities") or []:
+                          vuln_id = vuln.get("id")
+                          if vuln_id:
+                              found[(eco, name, vuln_id)] = version
+              return found
+
+          base_vulns = load_vulns(sys.argv[1])
+          head_vulns = load_vulns(sys.argv[2])
+          introduced = sorted(set(head_vulns) - set(base_vulns))
+
+          if introduced:
+              print("Newly introduced OSV vulnerabilities in uv.lock:", file=sys.stderr)
+              for eco, name, vuln_id in introduced:
+                  version = head_vulns[(eco, name, vuln_id)]
+                  print(f"  - {vuln_id}: {eco}/{name}@{version}", file=sys.stderr)
+              sys.exit(1)
+
+          preexisting = len(set(head_vulns) & set(base_vulns))
+          print(f"No new OSV vulnerabilities introduced ({preexisting} pre-existing on base).")
+          PY

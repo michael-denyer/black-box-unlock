@@ -37,6 +37,7 @@ def _tokenize_path_glob(pattern: str) -> tuple[_GlobToken, ...]:
         raise ValueError(
             f"path-role pattern exceeds maximum length of {MAX_PATTERN_LENGTH} characters"
         )
+    has_slash = "/" in pattern
     normalized = _normalize_path_glob(pattern)
 
     tokens: list[_GlobToken] = []
@@ -66,6 +67,7 @@ def _tokenize_path_glob(pattern: str) -> tuple[_GlobToken, ...]:
             if literal:
                 tokens.append(("lit", "".join(literal)))
                 literal.clear()
+            wildcard_count += 1
             tokens.append(("?", ""))
         else:
             literal.append(character)
@@ -78,7 +80,7 @@ def _tokenize_path_glob(pattern: str) -> tuple[_GlobToken, ...]:
     if wildcard_count > MAX_WILDCARD_COUNT:
         raise ValueError(f"path-role pattern exceeds maximum of {MAX_WILDCARD_COUNT} wildcards")
 
-    if "/" not in normalized and not normalized.startswith("**"):
+    if not has_slash and not normalized.startswith("**"):
         tokens.insert(0, ("**/", ""))
     return tuple(tokens)
 

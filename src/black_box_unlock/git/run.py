@@ -163,27 +163,48 @@ def is_shallow(repo_path: Path) -> bool:
     return run_git(repo_path, ["rev-parse", "--is-shallow-repository"]).strip() == "true"
 
 
-def tree_paths(repo_path: Path, rev: str = "HEAD") -> tuple[frozenset[str], frozenset[str]]:
-    """Return ``(all_paths, regular_paths)`` at ``rev`` using one ``git ls-tree -z`` call.
-
-    ``regular_paths`` excludes symlinks (mode 120000) and submodules (mode 160000).
-    """
-    validate_git_rev(rev)
-    output = run_git(
-        repo_path,
-        ["ls-tree", "-r", "--full-tree", "-z", "--end-of-options", rev],
-        tolerate_unborn=True,
-    )
+def _parse_ls_tree_z(
+    output: str, *, include_symlinks: bool = False
+) -> tuple[frozenset[str], dict[str, str]]:
+    """Parse ``git ls-tree -r --full-tree -z`` output into ``(all_paths, blob_oids)``."""
+    excluded_modes = ("160000",) if include_symlinks else ("120000", "160000")
     all_paths: set[str] = set()
-    regular_paths: set[str] = set()
+    blob_oids: dict[str, str] = {}
     for entry in output.split("\0"):
         if not entry or "\t" not in entry:
             continue
         meta, path = entry.split("\t", 1)
         all_paths.add(path)
-        if not meta.startswith(("120000 ", "160000 ")):
-            regular_paths.add(path)
-    return frozenset(all_paths), frozenset(regular_paths)
+        parts = meta.split(" ")
+        if len(parts) == 3:
+            mode, kind, oid = parts
+            if mode not in excluded_modes and kind == "blob":
+                blob_oids[path] = oid
+    return frozenset(all_paths), blob_oids
+
+
+def tree_entries(repo_path: Path, rev: str = "HEAD") -> tuple[frozenset[str], dict[str, str]]:
+    """Return ``(all_paths, regular_oids)`` at ``rev`` using one ``git ls-tree -z`` call.
+
+    ``regular_oids`` maps each regular-file path (excluding symlinks and submodules)
+    to its Git blob OID.
+    """
+    validate_git_rev(rev)
+    output = run_git(
+        repo_path,
+        ["ls-tree", "-r", "--full-tree", "-z", rev, "--"],
+        tolerate_unborn=True,
+    )
+    return _parse_ls_tree_z(output)
+
+
+def tree_paths(repo_path: Path, rev: str = "HEAD") -> tuple[frozenset[str], frozenset[str]]:
+    """Return ``(all_paths, regular_paths)`` at ``rev`` using one ``git ls-tree -z`` call.
+
+    ``regular_paths`` excludes symlinks (mode 120000) and submodules (mode 160000).
+    """
+    all_paths, regular_oids = tree_entries(repo_path, rev)
+    return all_paths, frozenset(regular_oids)
 
 
 def head_paths(repo_path: Path, rev: str = "HEAD") -> frozenset[str]:
@@ -197,27 +218,66 @@ def head_paths(repo_path: Path, rev: str = "HEAD") -> frozenset[str]:
     validate_git_rev(rev)
     output = run_git(
         repo_path,
-        ["ls-tree", "-r", "--name-only", "--full-tree", "--end-of-options", rev],
+        ["ls-tree", "-r", "--name-only", "--full-tree", "-z", rev, "--"],
     )
-    return frozenset(output.splitlines())
+    return frozenset(path for path in output.split("\0") if path)
 
 
-def _non_symlink_paths(repo_path: Path, rev: str | None, paths: list[str]) -> list[str]:
-    """Filter paths to regular-file entries at ``rev`` (or the index when ``rev == ""``).
-
-    Symlinks (mode 120000) and submodules (mode 160000) are omitted so callers
-    never score symlink target strings or dereference paths outside the repo.
-    """
+def _blob_oids_at_rev(
+    repo_path: Path, rev: str, *, include_symlinks: bool = False
+) -> dict[str, str]:
+    """Map tracked paths at ``rev`` (or the git index when ``rev == ""``) to blob OIDs."""
+    excluded_modes = ("160000",) if include_symlinks else ("120000", "160000")
     if rev == "":
         output = run_git(repo_path, ["ls-files", "-s", "-z"])
-        regular = {
-            entry.split("\t", 1)[1]
-            for entry in output.split("\0")
-            if entry and not entry.startswith(("120000 ", "160000 "))
-        }
-    else:
-        _, regular = tree_paths(repo_path, rev or "HEAD")
-    return [path for path in paths if path in regular]
+        oids: dict[str, str] = {}
+        for entry in output.split("\0"):
+            if not entry or "\t" not in entry:
+                continue
+            meta, path = entry.split("\t", 1)
+            parts = meta.split(" ")
+            if len(parts) == 3:
+                mode, oid, stage = parts
+                if mode not in excluded_modes and stage == "0":
+                    oids[path] = oid
+        return oids
+    validate_git_rev(rev)
+    output = run_git(
+        repo_path,
+        ["ls-tree", "-r", "--full-tree", "-z", rev, "--"],
+        tolerate_unborn=True,
+    )
+    _, oids = _parse_ls_tree_z(output, include_symlinks=include_symlinks)
+    return oids
+
+
+def _resolve_unsafe_batch_specs(repo_path: Path, specs: list[str]) -> dict[str, str]:
+    """Resolve line-break-containing ``<rev>:<path>`` specs to hex OIDs via NUL-delimited listings."""
+    by_rev: dict[str, list[tuple[str, str]]] = {}
+    for spec in specs:
+        if "\0" in spec or ":" not in spec:
+            continue
+        rev, path = spec.split(":", 1)
+        if "\n" in rev or "\r" in rev:
+            continue
+        if rev != "":
+            try:
+                validate_git_rev(rev)
+            except InvalidRevisionError:
+                continue
+        by_rev.setdefault(rev, []).append((spec, path))
+
+    resolved: dict[str, str] = {}
+    for rev, items in by_rev.items():
+        try:
+            oids = _blob_oids_at_rev(repo_path, rev, include_symlinks=True)
+        except subprocess.CalledProcessError:
+            continue
+        for spec, path in items:
+            oid = oids.get(path)
+            if oid is not None:
+                resolved[spec] = oid
+    return resolved
 
 
 def batch_cat_file(
@@ -226,19 +286,37 @@ def batch_cat_file(
     *,
     strict: bool = False,
 ) -> dict[str, tuple[str, str]]:
-    """Batch-read git blob objects by object spec (e.g. ``<rev>:<path>``).
+    """Batch-read git blob objects by object spec (e.g. blob OID or ``<rev>:<path>``).
 
     Returns ``{spec: (blob_oid, decoded_content)}`` for every spec that resolves
-    to a blob. Missing objects, trees, commits, and tags are omitted.
+    to a blob. Missing objects, trees, commits, and tags are omitted. Specs
+    containing line breaks are resolved to blob OIDs via NUL-delimited tree/index
+    listings so they can never split ``cat-file --batch`` requests.
     """
     unique_specs = list(dict.fromkeys(specs))
     if not unique_specs:
+        return {}
+    unsafe_specs = [spec for spec in unique_specs if any(ch in spec for ch in ("\n", "\r", "\0"))]
+    resolved_unsafe = _resolve_unsafe_batch_specs(repo_path, unsafe_specs) if unsafe_specs else {}
+
+    query_to_specs: dict[str, list[str]] = {}
+    for spec in unique_specs:
+        if any(ch in spec for ch in ("\n", "\r", "\0")):
+            query = resolved_unsafe.get(spec)
+            if query is None:
+                continue
+        else:
+            query = spec
+        query_to_specs.setdefault(query, []).append(spec)
+
+    queries = list(query_to_specs)
+    if not queries:
         return {}
     try:
         output = run_git_bytes(
             repo_path,
             ["cat-file", "--batch"],
-            stdin="".join(f"{spec}\n" for spec in unique_specs).encode(),
+            stdin="".join(f"{query}\n" for query in queries).encode(),
         )
     except subprocess.CalledProcessError as e:
         detail = (
@@ -249,16 +327,18 @@ def batch_cat_file(
         return {}
     contents: dict[str, tuple[str, str]] = {}
     pos = 0
-    for spec in unique_specs:
+    for query in queries:
         newline = output.index(b"\n", pos)
         header = output[pos:newline].decode(errors="ignore")
         pos = newline + 1
-        if header.endswith(" missing"):
+        if header.endswith((" missing", " ambiguous")):
             continue
         oid, kind, size = header.split(" ", 2)
         byte_len = int(size)
         if kind == "blob":
-            contents[spec] = (oid, output[pos : pos + byte_len].decode(errors="ignore"))
+            decoded = (oid, output[pos : pos + byte_len].decode(errors="ignore"))
+            for spec in query_to_specs[query]:
+                contents[spec] = decoded
         pos += byte_len + 1
     return contents
 
@@ -270,8 +350,13 @@ def read_git_blobs(
     *,
     strict: bool = False,
     regular_paths: frozenset[str] | None = None,
+    regular_oids: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Batch-read regular-file blobs at ``rev`` (or ``""`` for the git index).
+
+    Resolves paths to blob OIDs via NUL-delimited tree/index listings before
+    calling ``git cat-file --batch``, so filenames containing newlines cannot
+    split batch requests or shift responses.
 
     Missing paths, trees, symlinks (mode 120000), and submodules are omitted.
     When ``strict=True``, git tree/object lookup failures raise ``BlackBoxUnlockError``.
@@ -280,11 +365,9 @@ def read_git_blobs(
         return {}
     if rev != "":
         validate_git_rev(rev)
-    if regular_paths is not None:
-        selected = [path for path in paths if path in regular_paths]
-    else:
+    if regular_oids is None:
         try:
-            selected = _non_symlink_paths(repo_path, rev, paths)
+            regular_oids = _blob_oids_at_rev(repo_path, rev)
         except subprocess.CalledProcessError as e:
             if strict:
                 detail = (
@@ -294,11 +377,15 @@ def read_git_blobs(
                 )
                 raise BlackBoxUnlockError(f"git cat-file failed: {detail}") from e
             return {}
-    if not selected:
+    path_to_oid = {
+        path: regular_oids[path]
+        for path in paths
+        if path in regular_oids and (regular_paths is None or path in regular_paths)
+    }
+    if not path_to_oid:
         return {}
-    spec_to_path = {f"{rev}:{path}": path for path in selected}
-    blobs = batch_cat_file(repo_path, list(spec_to_path), strict=strict)
-    return {spec_to_path[spec]: content for spec, (_, content) in blobs.items()}
+    blobs = batch_cat_file(repo_path, list(path_to_oid.values()), strict=strict)
+    return {path: blobs[oid][1] for path, oid in path_to_oid.items() if oid in blobs}
 
 
 def relative_to_repo(repo_path: Path, file_path: str) -> str:

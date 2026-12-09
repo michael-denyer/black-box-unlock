@@ -16,6 +16,7 @@ from black_box_unlock.cicd.github_actions import (
     parse_workflow_runs,
 )
 from black_box_unlock.cicd.models import WorkflowJob, WorkflowRun
+from black_box_unlock.core.exceptions import InvalidRevisionError
 
 
 def _raw_run(**overrides) -> dict:
@@ -154,7 +155,16 @@ class TestGetFilesChanged:
 
         assert files == ["src/main.py", "tests/test_main.py"]
         mock_git.assert_called_once_with(
-            tmp_path, ["show", "--name-only", "--format=", "-m", "--first-parent", "abc123"]
+            tmp_path,
+            [
+                "show",
+                "--name-only",
+                "--format=",
+                "-m",
+                "--first-parent",
+                "--end-of-options",
+                "abc123",
+            ],
         )
 
     @patch("black_box_unlock.cicd.github_actions.run_git")
@@ -163,6 +173,13 @@ class TestGetFilesChanged:
 
         with pytest.raises(subprocess.CalledProcessError):
             get_files_changed("invalid")
+
+    @patch("black_box_unlock.cicd.github_actions.run_git")
+    def test_leading_dash_sha_is_rejected_before_running_git(self, mock_git, tmp_path):
+        with pytest.raises(InvalidRevisionError):
+            get_files_changed("--format=%H", repo_path=tmp_path)
+
+        mock_git.assert_not_called()
 
 
 class TestFetchJobsForRun:

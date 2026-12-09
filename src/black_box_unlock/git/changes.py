@@ -223,7 +223,7 @@ def collect_change_set(repo_path: Path, selector: ChangeSelector) -> ChangeSet:
         try:
             merge_base_oid = run_git(
                 repo_path,
-                ["merge-base", base_oid, oid],
+                ["merge-base", "--end-of-options", base_oid, oid],
             ).strip()
         except subprocess.CalledProcessError as error:
             raise ChangeSelectionError(
@@ -232,7 +232,14 @@ def collect_change_set(repo_path: Path, selector: ChangeSelector) -> ChangeSet:
         tracked = parse_name_status_z(
             run_git(
                 repo_path,
-                ["diff", "--name-status", "-z", "--find-renames", merge_base_oid],
+                [
+                    "diff",
+                    "--name-status",
+                    "-z",
+                    "--find-renames",
+                    "--end-of-options",
+                    merge_base_oid,
+                ],
             )
         )
         untracked = _untracked_paths(repo_path) if selector.include_untracked else []

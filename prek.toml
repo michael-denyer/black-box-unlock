@@ -35,7 +35,7 @@ hooks = [
 
 [[repos]]
 repo = "https://github.com/astral-sh/ruff-pre-commit"
-rev = "v0.15.22"
+rev = "9026c9127e153371d7a78dfcb0c45ae2046a3d10" # v0.17.6
 hooks = [
   {
     id = "ruff",
@@ -46,12 +46,12 @@ hooks = [
 
 [[repos]]
 repo = "https://github.com/DavidAnson/markdownlint-cli2"
-rev = "v0.22.1"
+rev = "996abf60411a8d954288ac9856aae7602b80cbda" # v0.22.1
 hooks = [{ id = "markdownlint-cli2" }]
 
 [[repos]]
 repo = "https://github.com/rhysd/actionlint"
-rev = "v1.7.12"
+rev = "914e7df21a07ef503a81201c76d2b11c789d3fca" # v1.7.12
 hooks = [{ id = "actionlint" }]
 
 [[repos]]

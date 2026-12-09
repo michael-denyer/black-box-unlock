@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ..core.models import FailedWorkflowRun, FlakyStepStats, SignalState, SignalStatus
-from ..git.run import run_git
+from ..git.run import run_git, validate_git_rev
 from .models import CIAnalysis, WorkflowJob, WorkflowRun
 
 GH_TIMEOUT_SECONDS = 60
@@ -95,8 +95,18 @@ def get_files_changed(commit_sha: str, repo_path: Path = Path(".")) -> list[str]
     so a CI failure on a merge or merge-queue commit still implicates paths.
     For a "merge main into feature" commit that is everything main brought in.
     """
+    validate_git_rev(commit_sha)
     output = run_git(
-        repo_path, ["show", "--name-only", "--format=", "-m", "--first-parent", commit_sha]
+        repo_path,
+        [
+            "show",
+            "--name-only",
+            "--format=",
+            "-m",
+            "--first-parent",
+            "--end-of-options",
+            commit_sha,
+        ],
     )
     return [line for line in output.splitlines() if line.strip()]
 

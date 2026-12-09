@@ -160,6 +160,7 @@ def _complexity_by_path(
     ensure_paths: frozenset[str],
     complexity_source: ComplexitySource,
     regular_paths: frozenset[str] | None = None,
+    regular_oids: dict[str, str] | None = None,
 ) -> dict[str, float]:
     """Score each path's complexity from git objects (default/index) or working tree."""
     if not (repo_path / ".git").exists():
@@ -174,6 +175,7 @@ def _complexity_by_path(
             blob_rev,
             blob_paths,
             regular_paths=None if complexity_source == "index" else regular_paths,
+            regular_oids=None if complexity_source == "index" else regular_oids,
         )
         if blob_paths
         else {}
@@ -277,6 +279,7 @@ def run_analysis(  # [2a] Main analysis pipeline
         ensure_paths=ensure_paths,
         complexity_source=complexity_source,
         regular_paths=window.regular_paths,
+        regular_oids=window.regular_oids,
     )
 
     # Build FileForensics for each file

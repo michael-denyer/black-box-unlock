@@ -13,7 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from .run import run_git
+from .run import run_git, validate_git_rev
 
 Clock = Literal["author", "committer"]
 
@@ -96,6 +96,8 @@ def fetch_git_history(
         NotAGitRepoError: If repo_path is not a git repository.
         GitToolNotFoundError: If the git binary is not installed.
     """
+    if rev is not None:
+        validate_git_rev(rev)
     output = run_git(
         repo_path,
         [
@@ -106,7 +108,7 @@ def fetch_git_history(
             "--find-renames",
             "-z",
             f"--pretty=format:{_PRETTY_FORMATS[clock]}",
-            *([rev] if rev is not None else []),
+            *(["--end-of-options", rev] if rev is not None else []),
         ],
         tolerate_unborn=True,
         timeout=timeout,

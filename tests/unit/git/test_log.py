@@ -7,7 +7,11 @@ from unittest.mock import patch
 
 import pytest
 
-from black_box_unlock.core.exceptions import GitToolNotFoundError, NotAGitRepoError
+from black_box_unlock.core.exceptions import (
+    GitToolNotFoundError,
+    InvalidRevisionError,
+    NotAGitRepoError,
+)
 from black_box_unlock.git.log import Commit, CommitFile, _parse_log_output, fetch_git_history
 
 # git log -z: \x01 marks a commit record whose header (iso-date, email, subject,
@@ -221,7 +225,16 @@ class TestFetchGitHistory:
         fetch_git_history(tmp_path, days=45, rev="abc123..HEAD")
 
         cmd = mock_run.call_args[0][0]
-        assert cmd[-1] == "abc123..HEAD"
+        assert cmd[-2:] == ["--end-of-options", "abc123..HEAD"]
+
+    @patch("black_box_unlock.git.run.subprocess.run")
+    def test_leading_dash_rev_is_rejected_before_running_git(self, mock_run, tmp_path):
+        (tmp_path / ".git").mkdir()
+
+        with pytest.raises(InvalidRevisionError):
+            fetch_git_history(tmp_path, days=45, rev="--all")
+
+        mock_run.assert_not_called()
 
     def test_unicode_paths_are_preserved(self, tmp_path):
         """Git core.quotePath=true would mangle non-ASCII paths; we must pass -c core.quotePath=false."""

@@ -25,7 +25,7 @@ from ..spans import (
     span_at,
     spans_for_language,
 )
-from .run import batch_cat_file, run_git
+from .run import batch_cat_file, run_git, validate_git_rev
 
 # Pairs sharing fewer commits than this are noise within a recency window.
 MIN_SHARED_REVISIONS = 2
@@ -236,6 +236,8 @@ def _git_patch_log(
     ``[file_path, *extra_paths]`` without ``--follow`` in ``--topo-order`` so
     sibling-branch edits on renamed paths merged into HEAD are recovered.
     """
+    if rev is not None:
+        validate_git_rev(rev)
     args = ["log", f"--since={days} days ago"]
     if extra_paths:
         args.append("--topo-order")
@@ -245,7 +247,7 @@ def _git_patch_log(
         "-p",
         "-U0",
         f"--pretty=format:{_PRETTY_FORMAT}",
-        *([rev] if rev is not None else []),
+        *(["--end-of-options", rev] if rev is not None else []),
         "--",
         file_path,
         *(extra_paths or []),

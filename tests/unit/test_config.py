@@ -100,3 +100,43 @@ def test_profile_names_cannot_hide_whitespace(tmp_path):
 
     with pytest.raises(ConfigurationError, match="padded with whitespace"):
         load_project_config(tmp_path)
+
+
+def test_symlinked_config_pointing_outside_repo_is_rejected(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.toml"
+    outside.write_text("[coupling]\nmin_ratio = 0.5\n")
+    (repo / ".bbu.toml").symlink_to(outside)
+
+    with pytest.raises(ConfigurationError, match="symlinks are not allowed"):
+        load_project_config(repo)
+
+
+def test_symlinked_config_pointing_inside_repo_is_rejected(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    target = repo / "real.toml"
+    target.write_text("[coupling]\nmin_ratio = 0.5\n")
+    (repo / ".bbu.toml").symlink_to(target)
+
+    with pytest.raises(ConfigurationError, match="symlinks are not allowed"):
+        load_project_config(repo)
+
+
+def test_dangling_symlink_config_is_rejected(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".bbu.toml").symlink_to(tmp_path / "does-not-exist.toml")
+
+    with pytest.raises(ConfigurationError, match="symlinks are not allowed"):
+        load_project_config(repo)
+
+
+def test_redos_path_role_pattern_in_config_is_rejected(tmp_path):
+    (tmp_path / ".bbu.toml").write_text(
+        '[[path_roles]]\npattern = "a/**/a/**/a/**/a/**/a/**/b"\nrole = "source"\n'
+    )
+
+    with pytest.raises(ConfigurationError, match="globstars"):
+        load_project_config(tmp_path)

@@ -28,10 +28,23 @@ class TestWorkflowRun:
             WorkflowRun(
                 run_id=123,
                 workflow_name="CI",
+                run_url="https://github.com/example/repo/actions/runs/123",
                 commit_sha="abc123",
                 conclusion="success",
                 created_at=datetime(2026, 1, 26, tzinfo=timezone.utc),
                 run_attempt=0,
+            )
+
+    @pytest.mark.parametrize("bad_sha", ["--all", "-p", "abc def", "abc\n123", "abc\x00123"])
+    def test_commit_sha_rejects_option_injection_and_whitespace(self, bad_sha):
+        with pytest.raises(ValidationError):
+            WorkflowRun(
+                run_id=123,
+                workflow_name="CI",
+                run_url="https://github.com/example/repo/actions/runs/123",
+                commit_sha=bad_sha,
+                conclusion="failure",
+                created_at=datetime(2026, 1, 26, tzinfo=timezone.utc),
             )
 
 

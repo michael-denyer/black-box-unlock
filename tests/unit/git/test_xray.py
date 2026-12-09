@@ -1,5 +1,10 @@
 """Unit tests for X-Ray patch parsing and attribution."""
 
+from unittest.mock import patch
+
+import pytest
+
+from black_box_unlock.core.exceptions import InvalidRevisionError
 from black_box_unlock.git.xray import (
     DIFF_DRIVERS,
     HEADER_ONLY_ATTRIBUTION,
@@ -7,6 +12,7 @@ from black_box_unlock.git.xray import (
     _attribute_hunk,
     _attributes_content,
     _build_functions,
+    _git_patch_log,
     _header_name,
     parse_patch_log,
 )
@@ -212,3 +218,11 @@ class TestBuildFunctions:
         assert main.complexity is None
         assert main.hotspot_score is None
         assert main.score_unavailable_reason == HEADER_ONLY_ATTRIBUTION
+
+
+@patch("black_box_unlock.git.xray.run_git")
+def test_git_patch_log_rejects_leading_dash_rev(mock_git, tmp_path):
+    with pytest.raises(InvalidRevisionError):
+        _git_patch_log(tmp_path, "src/a.py", 30, rev="--all", use_diff_drivers=False)
+
+    mock_git.assert_not_called()

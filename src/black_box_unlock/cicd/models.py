@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..core.models import FailedWorkflowRun, FlakyStepStats, SignalStatus
 
@@ -18,6 +18,15 @@ class WorkflowRun(BaseModel):
     conclusion: str
     created_at: datetime
     run_attempt: int = Field(default=1, ge=1)
+
+    @field_validator("commit_sha")
+    @classmethod
+    def commit_sha_is_safe_git_rev(cls, value: str) -> str:
+        if value.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in value):
+            raise ValueError(
+                "commit_sha must not start with '-' or contain whitespace or control characters"
+            )
+        return value
 
     @property
     def failure_conclusion(self) -> Literal["failure", "timed_out"] | None:

@@ -3,10 +3,84 @@
 import re
 from functools import lru_cache
 from pathlib import PurePosixPath
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from .core.models import PathRole
+
+MAX_PATTERN_LENGTH = 256
+MAX_GLOBSTAR_COUNT = 4
+MAX_WILDCARD_COUNT = 8
+
+_GlobTokenKind = Literal["lit", "?", "*", "**/", "**"]
+_GlobToken = tuple[_GlobTokenKind, str]
+_MULTI_STAR_RE = re.compile(r"\*{3,}")
+_REPEATED_GLOBSTAR_SLASH_RE = re.compile(r"(?:\*\*/)+")
+_TRAILING_GLOBSTAR_PAIR_RE = re.compile(r"(?:\*\*/)+\*\*(?=$|/)")
+
+
+def _normalize_path_glob(pattern: str) -> str:
+    """Normalize trailing slashes and collapse redundant ``**`` / ``**/`` / ``***+`` runs."""
+    normalized = pattern.rstrip("/")
+    if pattern.endswith("/"):
+        normalized += "/**"
+    normalized = _MULTI_STAR_RE.sub("**", normalized)
+    normalized = _REPEATED_GLOBSTAR_SLASH_RE.sub("**/", normalized)
+    normalized = _TRAILING_GLOBSTAR_PAIR_RE.sub("**", normalized)
+    return normalized
+
+
+def _tokenize_path_glob(pattern: str) -> tuple[_GlobToken, ...]:
+    """Validate and tokenize a path-role glob into linear-time matcher tokens."""
+    if len(pattern) > MAX_PATTERN_LENGTH:
+        raise ValueError(
+            f"path-role pattern exceeds maximum length of {MAX_PATTERN_LENGTH} characters"
+        )
+    normalized = _normalize_path_glob(pattern)
+
+    tokens: list[_GlobToken] = []
+    literal: list[str] = []
+    globstar_count = 0
+    wildcard_count = 0
+    index = 0
+    while index < len(normalized):
+        character = normalized[index]
+        if character == "*":
+            if literal:
+                tokens.append(("lit", "".join(literal)))
+                literal.clear()
+            if index + 1 < len(normalized) and normalized[index + 1] == "*":
+                globstar_count += 1
+                wildcard_count += 1
+                index += 2
+                if index < len(normalized) and normalized[index] == "/":
+                    tokens.append(("**/", ""))
+                    index += 1
+                else:
+                    tokens.append(("**", ""))
+                continue
+            wildcard_count += 1
+            tokens.append(("*", ""))
+        elif character == "?":
+            if literal:
+                tokens.append(("lit", "".join(literal)))
+                literal.clear()
+            tokens.append(("?", ""))
+        else:
+            literal.append(character)
+        index += 1
+    if literal:
+        tokens.append(("lit", "".join(literal)))
+
+    if globstar_count > MAX_GLOBSTAR_COUNT:
+        raise ValueError(f"path-role pattern exceeds maximum of {MAX_GLOBSTAR_COUNT} globstars")
+    if wildcard_count > MAX_WILDCARD_COUNT:
+        raise ValueError(f"path-role pattern exceeds maximum of {MAX_WILDCARD_COUNT} wildcards")
+
+    if "/" not in normalized and not normalized.startswith("**"):
+        tokens.insert(0, ("**/", ""))
+    return tuple(tokens)
 
 
 class PathRoleRule(BaseModel):
@@ -29,11 +103,12 @@ class PathRoleRule(BaseModel):
             raise ValueError("path-role pattern must not traverse outside the repository")
         if "[" in pattern or "]" in pattern:
             raise ValueError("path-role patterns support *, **, and ? but not character classes")
+        _tokenize_path_glob(pattern)
         return pattern
 
     def matches(self, path: str) -> bool:
         """Return whether this rule matches one Git-style repository path."""
-        return _compile_path_glob(self.pattern).fullmatch(path) is not None
+        return _match_path_glob(_compile_path_glob(self.pattern), path)
 
 
 class PathRoleClassification(BaseModel):
@@ -44,40 +119,67 @@ class PathRoleClassification(BaseModel):
 
 
 @lru_cache(maxsize=256)
-def _compile_path_glob(pattern: str) -> re.Pattern[str]:
-    """Compile a small, path-aware glob.
+def _compile_path_glob(pattern: str) -> tuple[_GlobToken, ...]:
+    """Compile a small, path-aware glob into bounded tokens for linear-time matching.
 
     ``*`` and ``?`` stay within a path segment. ``**`` crosses directories,
     and ``**/`` also matches zero directories.
     """
-    normalized = pattern.rstrip("/")
-    if pattern.endswith("/"):
-        normalized += "/**"
+    return _tokenize_path_glob(pattern)
 
-    expression: list[str] = []
-    index = 0
-    while index < len(normalized):
-        character = normalized[index]
-        if character == "*":
-            if index + 1 < len(normalized) and normalized[index + 1] == "*":
-                index += 2
-                if index < len(normalized) and normalized[index] == "/":
-                    expression.append("(?:.*/)?")
-                    index += 1
-                else:
-                    expression.append(".*")
-                continue
-            expression.append("[^/]*")
-        elif character == "?":
-            expression.append("[^/]")
-        else:
-            expression.append(re.escape(character))
-        index += 1
 
-    body = "".join(expression)
-    if "/" not in normalized:
-        body = rf"(?:.*/)?{body}"
-    return re.compile(body)
+def _match_path_glob(tokens: tuple[_GlobToken, ...], path: str) -> bool:
+    """Match ``path`` against ``tokens`` in worst-case polynomial time without regex backtracking."""
+    n = len(path)
+    all_bits = (1 << (n + 1)) - 1
+    states = 1  # bit i set iff prefix path[:i] matched the tokens seen so far
+    for kind, value in tokens:
+        if not states:
+            return False
+        if kind == "lit":
+            length = len(value)
+            nxt = 0
+            pending = states
+            while pending:
+                lsb = pending & -pending
+                pos = lsb.bit_length() - 1
+                if path.startswith(value, pos):
+                    nxt |= 1 << (pos + length)
+                pending ^= lsb
+            states = nxt
+        elif kind == "?":
+            nxt = 0
+            pending = states
+            while pending:
+                lsb = pending & -pending
+                pos = lsb.bit_length() - 1
+                if pos < n and path[pos] != "/":
+                    nxt |= 1 << (pos + 1)
+                pending ^= lsb
+            states = nxt
+        elif kind == "*":
+            nxt = states
+            pending = states
+            while pending:
+                lsb = pending & -pending
+                pos = lsb.bit_length() - 1
+                slash = path.find("/", pos)
+                end = n if slash == -1 else slash
+                nxt |= ((1 << (end - pos + 1)) - 1) << pos
+                pending ^= lsb
+            states = nxt
+        elif kind == "**":
+            first = (states & -states).bit_length() - 1
+            states = all_bits ^ ((1 << first) - 1)
+        else:  # "**/"
+            first = (states & -states).bit_length() - 1
+            nxt = states
+            slash = path.find("/", first)
+            while slash != -1:
+                nxt |= 1 << (slash + 1)
+                slash = path.find("/", slash + 1)
+            states = nxt
+    return bool(states & (1 << n))
 
 
 _TEST_SEGMENTS = frozenset({"test", "tests", "spec", "specs", "__tests__"})

@@ -1,11 +1,17 @@
 """Tests for project and built-in path-role classification."""
 
+import time
+
 import pytest
 from pydantic import ValidationError
 
 from black_box_unlock.path_roles import (
+    MAX_GLOBSTAR_COUNT,
+    MAX_PATTERN_LENGTH,
+    MAX_WILDCARD_COUNT,
     PathRole,
     PathRoleRule,
+    _normalize_path_glob,
     classify_path_role,
 )
 
@@ -66,10 +72,43 @@ def test_product_assets_are_source_files(path):
     assert classify_path_role(path).role is PathRole.source
 
 
-@pytest.mark.parametrize("pattern", ["", "/absolute/**", "../outside/**", "file[0-9].py"])
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "",
+        "/absolute/**",
+        "../outside/**",
+        "file[0-9].py",
+        "a" * (MAX_PATTERN_LENGTH + 1),
+        "/".join(["a", "**"] * (MAX_GLOBSTAR_COUNT + 1)),
+        "*".join(["a"] * (MAX_WILDCARD_COUNT + 2)),
+    ],
+)
 def test_invalid_or_unsupported_patterns_fail_at_the_config_boundary(pattern):
     with pytest.raises(ValidationError):
         PathRoleRule(pattern=pattern, role=PathRole.source)
+
+
+def test_consecutive_globstars_collapse_without_changing_match_behavior():
+    assert _normalize_path_glob("a/**/**/**/b") == "a/**/b"
+    assert _normalize_path_glob("**/**/**/") == "**"
+    assert _normalize_path_glob("a/**/**") == "a/**"
+    assert _normalize_path_glob("a/***/b") == "a/**/b"
+
+    rule = PathRoleRule(pattern="app/**/**/**/*.rb", role=PathRole.source)
+    assert rule.matches("app/model.rb") is True
+    assert rule.matches("app/models/user.rb") is True
+    assert rule.matches("other/model.rb") is False
+
+
+def test_pathological_glob_within_caps_matches_in_linear_time():
+    rule = PathRoleRule(pattern="a/**/a/**/a/**/a/**/a*a*a*a*b", role=PathRole.source)
+    adversarial_path = "a/" * 80 + "a" * 80 + "c"
+
+    started = time.perf_counter()
+    assert rule.matches(adversarial_path) is False
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert elapsed_ms < 200.0
 
 
 @pytest.mark.parametrize(

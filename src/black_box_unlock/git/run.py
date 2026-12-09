@@ -11,6 +11,7 @@ from pathlib import Path
 from ..core.exceptions import (
     BlackBoxUnlockError,
     GitToolNotFoundError,
+    InvalidRevisionError,
     NotAGitRepoError,
     RepositoryPathError,
 )
@@ -131,14 +132,28 @@ def run_git_bytes(repo_path: Path, args: list[str], *, stdin: bytes = b"") -> by
     return _run(_git_command(repo_path, args), text=False, stdin=stdin).stdout
 
 
+def validate_git_rev(rev: str) -> str:
+    """Reject empty, whitespace-padded, NUL-containing, or leading-dash revision strings."""
+    if not rev or rev != rev.strip() or "\0" in rev or rev.startswith("-"):
+        raise InvalidRevisionError(f"Invalid Git revision: {rev!r}")
+    return rev
+
+
 def head_oid(repo_path: Path, rev: str = "HEAD") -> str | None:
     """Return the full oid of rev (HEAD by default), or None when rev names no commit.
 
     An unborn HEAD makes git say "unknown revision", which is not one of the
     unborn markers run_git tolerates, so the verify failure is caught here.
     """
+    validate_git_rev(rev)
     try:
-        return run_git(repo_path, ["rev-parse", "--verify", f"{rev}^{{commit}}"]).strip() or None
+        return (
+            run_git(
+                repo_path,
+                ["rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}"],
+            ).strip()
+            or None
+        )
     except subprocess.CalledProcessError:
         return None
 
@@ -153,9 +168,10 @@ def tree_paths(repo_path: Path, rev: str = "HEAD") -> tuple[frozenset[str], froz
 
     ``regular_paths`` excludes symlinks (mode 120000) and submodules (mode 160000).
     """
+    validate_git_rev(rev)
     output = run_git(
         repo_path,
-        ["ls-tree", "-r", "--full-tree", "-z", rev],
+        ["ls-tree", "-r", "--full-tree", "-z", "--end-of-options", rev],
         tolerate_unborn=True,
     )
     all_paths: set[str] = set()
@@ -176,8 +192,13 @@ def head_paths(repo_path: Path, rev: str = "HEAD") -> frozenset[str]:
     Raises:
         NotAGitRepoError: If repo_path is not a git repository.
         GitToolNotFoundError: If the git binary is not installed.
+        InvalidRevisionError: If rev starts with '-' or is malformed.
     """
-    output = run_git(repo_path, ["ls-tree", "-r", "--name-only", "--full-tree", rev])
+    validate_git_rev(rev)
+    output = run_git(
+        repo_path,
+        ["ls-tree", "-r", "--name-only", "--full-tree", "--end-of-options", rev],
+    )
     return frozenset(output.splitlines())
 
 
@@ -257,6 +278,8 @@ def read_git_blobs(
     """
     if not paths:
         return {}
+    if rev != "":
+        validate_git_rev(rev)
     if regular_paths is not None:
         selected = [path for path in paths if path in regular_paths]
     else:

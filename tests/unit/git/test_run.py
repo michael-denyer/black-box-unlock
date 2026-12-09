@@ -5,8 +5,20 @@ from pathlib import Path
 
 import pytest
 
-from black_box_unlock.core.exceptions import NotAGitRepoError, RepositoryPathError
-from black_box_unlock.git.run import head_oid, relative_to_repo, run_git_bytes
+from black_box_unlock.core.exceptions import (
+    InvalidRevisionError,
+    NotAGitRepoError,
+    RepositoryPathError,
+)
+from black_box_unlock.git.run import (
+    head_oid,
+    head_paths,
+    read_git_blobs,
+    relative_to_repo,
+    run_git_bytes,
+    tree_paths,
+    validate_git_rev,
+)
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -80,3 +92,35 @@ class TestRunGitBytes:
     def test_missing_repository_is_refused_before_git_runs(self, tmp_path):
         with pytest.raises(NotAGitRepoError):
             run_git_bytes(tmp_path, ["cat-file", "--batch"])
+
+
+class TestRevisionOptionInjectionGuard:
+    @pytest.mark.parametrize(
+        "bad_rev",
+        ["--all", "--version", "-n1", "-", "", " HEAD", "HEAD ", "HEAD\x00bad"],
+    )
+    def test_validate_git_rev_rejects_option_like_and_malformed_revisions(self, bad_rev):
+        with pytest.raises(InvalidRevisionError):
+            validate_git_rev(bad_rev)
+
+    @pytest.mark.parametrize("bad_rev", ["--version", "--git-dir", "-1"])
+    def test_git_helpers_reject_leading_dash_revisions_before_running_git(self, repo, bad_rev):
+        with pytest.raises(InvalidRevisionError):
+            head_oid(repo, bad_rev)
+        with pytest.raises(InvalidRevisionError):
+            tree_paths(repo, bad_rev)
+        with pytest.raises(InvalidRevisionError):
+            head_paths(repo, bad_rev)
+        with pytest.raises(InvalidRevisionError):
+            read_git_blobs(repo, bad_rev, ["src/a.py"])
+
+    def test_tree_and_head_paths_work_with_end_of_options(self, repo):
+        _git(repo, "add", ".")
+        _git(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "init")
+
+        all_paths, regular_paths = tree_paths(repo, "HEAD")
+        assert "src/a.py" in all_paths
+        assert "link.py" in all_paths
+        assert "src/a.py" in regular_paths
+        assert "link.py" not in regular_paths
+        assert head_paths(repo, "HEAD") == all_paths

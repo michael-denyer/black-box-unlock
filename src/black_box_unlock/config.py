@@ -1,5 +1,6 @@
 """Load and resolve project-specific review configuration."""
 
+import os
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -49,11 +50,20 @@ class ProjectConfig(BaseModel):
 
 def load_project_config(repo_path: Path) -> ProjectConfig:
     """Parse and validate ``.bbu.toml`` at the external configuration seam."""
-    config_path = repo_path.resolve() / CONFIG_FILE_NAME
+    resolved_repo = repo_path.resolve()
+    config_path = resolved_repo / CONFIG_FILE_NAME
+    if config_path.is_symlink():
+        raise ConfigurationError(f"Invalid {CONFIG_FILE_NAME}: symlinks are not allowed")
     if not config_path.exists():
         return ProjectConfig()
+    resolved_config = config_path.resolve()
+    if not resolved_config.is_relative_to(resolved_repo):
+        raise ConfigurationError(
+            f"Invalid {CONFIG_FILE_NAME}: resolved path lies outside the repository"
+        )
     try:
-        with config_path.open("rb") as handle:
+        fd = os.open(config_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as handle:
             raw = tomllib.load(handle)
         return ProjectConfig.model_validate(raw)
     except (OSError, tomllib.TOMLDecodeError, ValidationError) as error:

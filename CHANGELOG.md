@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-09
+
+### Security
+
+- Validate git revision and GitHub `commit_sha` inputs against leading-`-` option injection, terminate git options cleanly across subprocess calls, and batch `git cat-file` via resolved hex OIDs for newline-safe filenames.
+- Replace backtracking regex matching in `.bbu.toml` `path_roles` globs with a bounded linear-time NFA matcher, enforce wildcard/length caps, and reject symlinked `.bbu.toml` configs with `O_NOFOLLOW`.
+- SHA-pin all `prek.toml` hooks, enforce `UV_LOCKED=1` in CI, add differential/SARIF digest-pinned OSV-Scanner coverage, and verify release artifact SHA-256 digests across jobs.
+
 ## [2.3.0] - 2026-12-04
 
 ### Added

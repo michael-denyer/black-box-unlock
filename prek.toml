@@ -89,10 +89,10 @@ hooks = [
     pass_filenames = false
   },
   {
-    id = "pyrefly",
-    name = "pyrefly (production types)",
+    id = "ty",
+    name = "ty (production types)",
     language = "system",
-    entry = "uv run pyrefly check",
+    entry = "uv run ty check",
     files = '^(src/.*\.py|pyproject\.toml)$',
     pass_filenames = false
   },

@@ -1,6 +1,7 @@
 """Load and resolve project-specific review configuration."""
 
 import os
+import sys
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -9,9 +10,9 @@ from .core.exceptions import ConfigurationError
 from .core.models import CouplingPolicy
 from .path_roles import PathRoleRule
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:  # pragma: no cover - exercised by the Python 3.10 CI job
+else:  # pragma: no cover - exercised by the Python 3.10 CI job
     import tomli as tomllib
 
 CONFIG_FILE_NAME = ".bbu.toml"

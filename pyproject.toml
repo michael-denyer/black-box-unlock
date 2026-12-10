@@ -81,10 +81,14 @@ target-version = "py310"
 select = ["E", "F", "I", "B", "UP"]
 ignore = ["E501", "B008"]  # B008: typer.Option in function defaults is idiomatic
 
-[tool.pyrefly]
-preset = "default"
-project-includes = ["src"]
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.environment]
 python-version = "3.10"
+
+[tool.ty.terminal]
+error-on-warning = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -93,10 +97,10 @@ addopts = "-v --tb=short -n 3 --timeout=30"
 [dependency-groups]
 dev = [
     "prek>=0.4.11",
-    # Pyrefly checks the Python 3.10 fallback import even on newer interpreters.
+    # ty checks the Python 3.10 fallback import even on newer interpreters.
     "tomli>=2.0.0",
     # Exact pins keep local and CI diagnostics stable. Both tools may add
     # findings in ordinary releases.
-    "pyrefly==1.5.0",
+    "ty==1.3.0",
     "zizmor==1.30.1",
 ]

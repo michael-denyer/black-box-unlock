@@ -139,10 +139,10 @@ _R = TypeVar("_R")
 def _tool(*, open_world: bool) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
     """Register fn as a read-only MCP tool with accurate annotations and error mapping."""
     annotations = ToolAnnotations(
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=open_world,
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=open_world,
     )
 
     def decorator(fn: Callable[_P, _R]) -> Callable[_P, _R]:

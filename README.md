@@ -266,7 +266,7 @@ uv run pytest -v
 bbu --verbose analyze-repo
 ```
 
-The `prek` gate covers repository hygiene, Ruff, Pyrefly, GitHub Actions
+The `prek` gate covers repository hygiene, Ruff, ty, GitHub Actions
 linting, Markdown and link checks, workflow security, and
 locked-dependency auditing. Link and dependency checks need network access.
 

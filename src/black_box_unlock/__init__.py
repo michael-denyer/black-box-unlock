@@ -3,4 +3,4 @@
 Investigate your codebase like a crime scene.
 """
 
-__version__ = "2.3.1"
+__version__ = "2.3.2"

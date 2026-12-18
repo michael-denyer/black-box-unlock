@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- CI measures line coverage and fails when it drops below 95%.
+
 ## [2.3.2] - 2026-12-17
 
 ### Changed

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Hypothesis property tests (`tests/unit/test_properties.py`): the indentation fallback agrees with `ast` on generated Python, brace scanners ignore braces inside strings and comments, every scanner keeps spans inside the file for text mixing declaration lines, delimiters and random text, `spearman_rho` matches the closed form and is rank-based, and `top_decile_share` does not depend on path names.
+
 ### Changed
 
 - CI measures line coverage and fails when it drops below 95%.

@@ -93,7 +93,7 @@ jobs:
 
       # The floor is the measured line coverage, rounded down to a whole percent.
       - name: Run tests
-        run: uv run pytest -v --cov=black_box_unlock --cov-report=term --cov-fail-under=95
+        run: uv run pytest -v --cov=black_box_unlock --cov-report=term-missing --cov-fail-under=95
 
   dogfood:
     # The tool analyzes its own repository: real-data smoke test for the whole

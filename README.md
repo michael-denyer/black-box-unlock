@@ -259,8 +259,8 @@ uv run prek install
 # Run the same quality and security checks as CI
 uv run prek run --all-files
 
-# Run tests
-uv run pytest -v
+# Run tests, failing below the coverage floor CI enforces
+uv run pytest -v --cov=black_box_unlock --cov-report=term-missing --cov-fail-under=95
 
 # Verbose output for debugging
 bbu --verbose analyze-repo

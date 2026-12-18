@@ -3,7 +3,7 @@
 import keyword
 
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, event, given, settings
 from hypothesis import strategies as st
 
 from black_box_unlock.spans import (
@@ -79,7 +79,8 @@ def noise_lines(draw) -> str:
             [
                 f'x = "{text}";',
                 f"// {text}",
-                f"/* {text.replace('*/', '')} */",
+                # No "/" inside, so the payload cannot close the comment early.
+                f"/* {text.replace('/', '')} */",
                 "y = 1;",
             ]
         )
@@ -97,7 +98,9 @@ def brace_sources(draw):
     for _ in range(draw(st.integers(min_value=1, max_value=4))):
         lines.extend(draw(st.lists(noise_lines(), max_size=2)))
         start = len(lines) + 1
-        lines.append(FUNCTION_LINE[language].format(name=draw(identifiers)))
+        # The prefix keeps names clear of every language's keywords.
+        name = "fn_" + draw(identifiers)
+        lines.append(FUNCTION_LINE[language].format(name=name))
         lines.extend("    " + line for line in draw(st.lists(noise_lines(), max_size=4)))
         lines.append("}")
         expected.append((start, len(lines)))
@@ -118,11 +121,32 @@ def test_brace_spans_ignore_braces_in_strings_and_comments(case):
 non_python = sorted(set(SPAN_LANGUAGES.values()) - {"python"})
 
 
+# Lines of declaration openers, closers and delimiters mixed with random text,
+# so the scanners find spans whose bounds the test can check.
+DELIMITER_LINES = ["}", "end", "def g():", "class C {", '"{', "/* {", "*/ }", "// }", "# {"]
+
+
+@st.composite
+def messy_sources(draw):
+    language = draw(st.sampled_from(non_python))
+    opener = FUNCTION_LINE.get(language, "def f").format(name="f")
+    line = st.one_of(
+        st.just(opener),
+        st.sampled_from(DELIMITER_LINES),
+        st.text(max_size=12),
+    )
+    indented = st.builds(str.__add__, st.sampled_from(["", "    "]), line)
+    return language, "\n".join(draw(st.lists(indented, max_size=30)))
+
+
 @PROPERTY
-@given(st.sampled_from(non_python), st.text(alphabet=st.characters(codec="utf-8"), max_size=400))
-def test_scanners_return_spans_inside_the_file_for_any_text(language, source):
+@given(messy_sources())
+def test_scanners_return_spans_inside_the_file_for_any_text(case):
+    language, source = case
     line_count = len(source.splitlines())
-    for span in [*spans_for_language(language, source), *indentation_spans(source)]:
+    spans = [*spans_for_language(language, source), *indentation_spans(source)]
+    event(f"spans found: {bool(spans)}")
+    for span in spans:
         assert 1 <= span.start <= span.end <= line_count
 
 
